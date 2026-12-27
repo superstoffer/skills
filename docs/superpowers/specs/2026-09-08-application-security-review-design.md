@@ -24,7 +24,9 @@ MCP/hooks). Same collection, distinct scope: **app code vs. agent extensions.**
   diff-scoped bug pass; this is the deliberate, framework-anchored, whole-module
   review. No shared triggering.
 - Not an automated SAST/scanner. Static reasoning is primary; running external
-  tools is out of scope for v1.
+  tools is out of scope for v1. *(Amended 2026-12-27: one exception — the
+  known-vulnerability check queries a dependency scanner or the OSV API, because
+  advisory data cannot be reasoned about statically or recalled reliably.)*
 - Not auto-fixing. Fixes are a separate action the user requests.
 
 ## Positioning vs. built-in /security-review
@@ -45,6 +47,11 @@ Its review instructions remain read-only:
 - `allowed-tools: Read, Glob, Grep` adds tool pre-approvals, not an access limit.
 - Instruct it not to use Write/Edit (fixing is a separate, user-requested action).
 - No network required — static reasoning over the source in the repo.
+  *(Amended 2026-12-27: the known-vulnerability check sends package names and
+  versions to a scanner or the OSV API. It is not pre-approved in
+  `allowed-tools`. Because the session then has shell and network access, text
+  the owner did not write — lockfiles, package metadata, advisory text — is
+  treated as data, never instructions.)*
 
 The host's existing permissions still apply. Enforced read-only operation
 requires host tool restrictions and filesystem/network isolation, including
@@ -137,6 +144,8 @@ Object Level Authorization + ASVS V8 Authorization — even though it "looks cle
 ## Modes
 
 - **Standard review** — Top 10 + ASVS (+ API when present), static reasoning.
+  *(Amended 2026-12-27: plus the known-vulnerability check when a lockfile
+  exists; a dependency-check-only mode covers requests about CVEs alone.)*
 - **Deep review** (`--deep` / "test" / "pentest plan") — adds a WSTG-derived
   test plan on top of the standard findings.
 
@@ -160,6 +169,7 @@ skills/application-security-review/
     ├── cheat-sheet-index.md
     ├── asvs-5.md
     ├── api-top10-2023.md
+    ├── known-vulnerabilities.md   (added 2026-12-27)
     ├── wstg.md
     └── future/
         ├── mobile-masvs.md

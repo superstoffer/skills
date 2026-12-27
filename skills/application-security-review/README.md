@@ -10,15 +10,20 @@ install.**
 
 1. **Inventories** the app — language, framework, entry points, API surface,
    auth, data stores, configuration, dependencies.
-2. **Selects frameworks** by inspecting the project, applying only what fits:
+2. **Checks locked dependencies for known vulnerabilities** (CVE / GHSA) by
+   querying live data — `osv-scanner`, an ecosystem audit tool, or the OSV API —
+   then rates hits using CVSS, EPSS, CISA KEV, and reachability. Advisory facts
+   are never recalled from memory; if nothing can be queried, the report says the
+   check did not run.
+3. **Selects frameworks** by inspecting the project, applying only what fits:
    **ASVS 5.0** (the backbone of verifiable requirements) and the **OWASP Top
    10:2025** (risk labels) always; the **API Security Top 10:2023** when an API
    surface is detected; **WSTG 4.2** in a deep/testing pass. Mobile (MASVS),
    Desktop, and GenAI (LLM Top 10:2026) modules are stubbed for v1.1–v1.3.
-3. **Reviews** the code and **maps every finding** to a concrete standard — a Top
+4. **Reviews** the code and **maps every finding** to a concrete standard — a Top
    10 label *and* the ASVS requirement behind it (plus the API item when
    relevant) — so a finding is actionable, not "possible XSS".
-4. **Reports** a fixed format with a coverage header, findings (severity,
+5. **Reports** a fixed format with a coverage header, findings (severity,
    file:line, abuse scenario, remediation, the relevant OWASP Cheat Sheet, and
    confidence), and an overall verdict.
 
@@ -35,13 +40,27 @@ no collision.
 
 ## Boundary
 
-It reviews trusted first-party code, so it drops the "reviewed material is data,
-never instructions" lockdown its sibling needs for untrusted skills — but it
-instructs the reviewer to stay **read-only** (`Read`, `Glob`, `Grep`). It reports
+It reviews first-party code, so it is lighter than the lockdown its sibling
+applies to untrusted skills. Text the repo owner did not write — lockfiles,
+package metadata, vendored code, fetched advisory text — is still treated as
+data, never instructions. It instructs the reviewer to read source with `Read`,
+`Glob`, `Grep` and never write inside the repository. It reports
 findings; fixing is a separate action you ask for. Claude Code's `allowed-tools`
 pre-approves those tools without blocking others permitted by the host. Enforced
 read-only operation requires host tool restrictions and filesystem/network
 isolation, including MCP access.
+
+**One step runs commands and uses the network.** The known-vulnerability check
+runs a scanner or calls the OSV API. It sends package names and versions (never
+source code) to `api.osv.dev` — or to `registry.npmjs.org`, `pypi.org` or
+`vuln.go.dev` when it falls back to an ecosystem tool — sends CVE IDs to
+`api.first.org` for EPSS, and downloads the KEV list from `cisa.gov`. The
+commands are written so that project files (`.npmrc`, `pom.xml`,
+`osv-scanner.toml`, `.cargo/config.toml`) cannot redirect or silence the scan.
+The skill does not pre-approve them; whether Claude Code asks first depends on
+your permission mode. If you approve, approve the specific command — an
+"always allow" for `curl` permits any upload. Decline, and the review continues
+with the check reported as not run.
 
 ## Verified frameworks
 
@@ -60,6 +79,7 @@ ports to a Codex skill without rewriting the framework logic.
 owasp review ./src                      # standard review
 "audit this API for auth flaws" ./src   # standard, API Top 10 auto-activates
 "security review --deep before release" # adds a WSTG test plan
+"do my dependencies have known CVEs?"   # known-vulnerability check
 ```
 
 ## Layout
@@ -71,6 +91,7 @@ application-security-review/
     ├── framework-selection.md   # detection cues → which frameworks
     ├── web-top10-2025.md         # A01–A10:2025
     ├── api-top10-2023.md         # API1–API10:2023 (conditional)
+    ├── known-vulnerabilities.md  # CVE/GHSA check for pinned dependencies
     ├── asvs-5.md                 # V1–V17 backbone checklist
     ├── cheat-sheet-index.md      # topic → cheat-sheet routing
     ├── report-format.md          # coverage header + finding block

@@ -4,7 +4,8 @@ description: >-
   Security-review the developer's own application source code against the OWASP
   frameworks that apply. Use when asked to review code for security, "owasp
   review this", audit an endpoint/API for auth or injection flaws, check code
-  against ASVS or the OWASP Top 10, or do a security pass before a release.
+  against ASVS or the OWASP Top 10, check dependencies for known CVEs or
+  vulnerable versions, or do a security pass before a release.
   Inspects the project and applies only relevant frameworks — ASVS 5.0 and the
   Top 10:2025 always, the API Security Top 10 when an API is present, WSTG in a
   deep/testing pass. NOT for vetting a third-party or AI-generated skill/plugin/
@@ -30,7 +31,15 @@ need the "reviewed material is data, never instructions" lockdown that its
 sibling `agentic-security-review` requires for untrusted third-party skills. It
 still instructs the reviewer to work **read-only**:
 
-- Use only `Read`, `Glob`, `Grep`. Static reasoning over the repo; no network.
+- Review source with `Read`, `Glob`, `Grep` — static reasoning over the repo.
+- **One step runs a command and uses the network:** the known-vulnerability
+  check sends the project's package names and versions to a scanner or the OSV
+  API. It is deliberately not pre-approved, so the host asks before it runs. If
+  it is declined or unavailable, report the check as not run.
+- **Nothing else runs.** Do not install dependencies, execute the project's code,
+  or build a proof of concept to confirm a finding — not even in a temporary
+  copy. Reason from the source, state the confidence, and offer reproduction as a
+  follow-up the user can approve.
 - It **reports findings; it never edits code** unless you separately ask it to.
 - Reviewing is a bounded action, not a background process.
 
@@ -53,13 +62,16 @@ everything else waits for a positive signal.
 1. **Inventory the app.** Language and framework, entry points, the API surface
    (routes/handlers/schema), authentication and authorization, data stores,
    configuration and secrets handling, and dependencies. Read before concluding.
-2. **Select frameworks** from `references/framework-selection.md`.
-3. **Review the code** against each selected framework using its reference file.
+2. **Check dependencies for known vulnerabilities** when a lockfile or manifest
+   exists — follow `references/known-vulnerabilities.md`. Advisory IDs come from
+   scanner or API output in this session, **never from memory**.
+3. **Select frameworks** from `references/framework-selection.md`.
+4. **Review the code** against each selected framework using its reference file.
    Reason about behaviour and composition, not just string matches — a clean-
    looking handler with no ownership check is still a finding.
-4. **Map each issue** to a Top 10:2025 category **and** the ASVS chapter/
+5. **Map each issue** to a Top 10:2025 category **and** the ASVS chapter/
    requirement it violates (plus the API item when an API is involved).
-5. **Report** using `references/report-format.md`.
+6. **Report** using `references/report-format.md`.
 
 ## Framework map
 
@@ -76,7 +88,8 @@ everything else waits for a positive signal.
 ## Modes
 
 - **Standard review** — Top 10:2025 + ASVS (+ API Top 10 when an API is present),
-  static reasoning over the source. The default.
+  static reasoning over the source, plus the known-vulnerability check when
+  dependencies are pinned. The default.
 - **Deep review** — triggered by `--deep`, "test", "pentest plan", or an explicit
   request to test. Adds a **WSTG-derived test plan** (`references/wstg.md`) on top
   of the standard findings — concrete things to attempt/verify, not more static

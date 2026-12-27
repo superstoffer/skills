@@ -23,7 +23,7 @@ Each skill is a self-contained folder under `skills/`, so you can also copy one 
 | [nuxt](skills/nuxt/README.md) | Supplies the Nuxt release boundary the docs blur — what your installed 4.x actually ships versus the 4.6 features the docs already describe — plus `compatibilityVersion: 5` behaviour, then verifies code typechecks, builds, and its server routes respond. |
 | [visual-design](skills/visual-design/README.md) | Encodes the visual craft Claude skips unaided — OKLCH palettes, a single emphasis device, and a mandatory optical pass — on anything with a visual surface, with the golden ratio ranked honestly. |
 | [agentic-security-review](skills/agentic-security-review/README.md) | Audits a skill, plugin, MCP server, or hook against the OWASP Agentic Skills Top 10 and the lethal trifecta before you install it — running read-only and treating the reviewed material as data, never instructions. |
-| [application-security-review](skills/application-security-review/README.md) | Reviews your own application code against the OWASP frameworks that apply — ASVS 5.0 and the Top 10:2025 always, the API Security Top 10 when an API is present — mapping each finding to a concrete standard with cheat-sheet remediation. Complements the built-in `/security-review`. |
+| [application-security-review](skills/application-security-review/README.md) | Reviews your own application code against the OWASP frameworks that apply — ASVS 5.0 and the Top 10:2025 always, the API Security Top 10 when an API is present — mapping each finding to a concrete standard with cheat-sheet remediation, and checks pinned dependencies for known CVEs against live advisory data. Complements the built-in `/security-review`. |
 
 ## License
 

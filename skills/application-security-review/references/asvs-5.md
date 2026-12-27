@@ -88,6 +88,9 @@ The 17 chapters:
 - Trust boundaries explicit; unsafe deserialization avoided; SSRF egress
   controls on server-side fetches.
 - Third-party code and supply chain vetted; dangerous sinks reviewed.
+- Remediation time frames for vulnerable third-party components are documented
+  (V15.1.1) and no component in use has breached them (V15.2.1) — checked with
+  `known-vulnerabilities.md`.
 
 ## V16 — Security Logging and Error Handling
 - Security events (authn, authz failures, input rejection) logged with enough

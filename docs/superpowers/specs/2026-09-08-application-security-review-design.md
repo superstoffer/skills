@@ -24,7 +24,9 @@ MCP/hooks). Same collection, distinct scope: **app code vs. agent extensions.**
   diff-scoped bug pass; this is the deliberate, framework-anchored, whole-module
   review. No shared triggering.
 - Not an automated SAST/scanner. Static reasoning is primary; running external
-  tools is out of scope for v1.
+  tools is out of scope for v1. *(Amended 2026-12-27: one exception — the
+  known-vulnerability check queries a dependency scanner or the OSV API, because
+  advisory data cannot be reasoned about statically or recalled reliably.)*
 - Not auto-fixing. Fixes are a separate action the user requests.
 
 ## Positioning vs. built-in /security-review
@@ -45,6 +47,9 @@ Its review instructions remain read-only:
 - `allowed-tools: Read, Glob, Grep` adds tool pre-approvals, not an access limit.
 - Instruct it not to use Write/Edit (fixing is a separate, user-requested action).
 - No network required — static reasoning over the source in the repo.
+  *(Amended 2026-12-27: the known-vulnerability check sends package names and
+  versions to a scanner or the OSV API. It is not pre-approved in
+  `allowed-tools`, so the host prompts for it.)*
 
 The host's existing permissions still apply. Enforced read-only operation
 requires host tool restrictions and filesystem/network isolation, including

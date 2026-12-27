@@ -13,10 +13,12 @@ was not in scope.
 Frameworks applied: ASVS 5.0; OWASP Top 10:2025[; API Security Top 10:2023 — API surface detected]
 Mode: Standard | Deep (WSTG test plan appended)
 Scope: <files / modules / feature reviewed>
-Known-vulnerability check: <tool and version; data as of <date>> [— direct dependencies only] | not run — <reason>
+Known-vulnerability check: <tool and version>; scanned <lockfiles>; queried <date>; KEV <feed date | not checked>; EPSS <date | not checked> [— direct dependencies only | transitive not checked for <file> | not scanned: <lockfile>]
+                         | not run — <reason>
+                         | n/a — no dependencies
 ```
 
-The last line is mandatory whenever the project has dependencies. "Not run" is an
+The last line is always present, in one of its three forms. "Not run" is an
 honest result; an absent line reads as "checked and clean".
 
 ## Finding block (repeat, most severe first)
@@ -57,28 +59,28 @@ cite the chapter (`Vx`) — never invent a requirement number.
 
 ## Dependency finding (known vulnerability)
 
-Same block, one per vulnerable **package**, with four lines added. Every ID,
-version, and score is copied from this session's scanner or API output. The
-template below deliberately contains no real advisory IDs, so nothing in it can
-be mistaken for scan output.
+The same block, one per vulnerable **package**, with these lines. Every ID,
+version, and score is copied from this session's command output; a field the
+output does not contain is written `not in output`. The template deliberately
+contains no real advisory IDs, so nothing in it can be mistaken for scan output.
 
 ```
 ### [SEVERITY] <package> <version> has known vulnerabilities
 - Frameworks: OWASP Top 10 A03:2025 — Software Supply Chain Failures; ASVS V15.2.1
-- Location: <lockfile> — <package>@<version> (direct dependency | via <direct dependency>)
-- Advisories: <advisory id> (<CVE alias>, CVSS <score>, <one-line flaw>); ...
-- Fixed in: <lowest version that resolves all of them> (same major | crosses a major)
-- Exploitation: KEV yes | no; EPSS <score> (<CVE>)
-- Source: <tool and version>, <database> queried <date>; KEV feed <date>
-- Problem: the pinned version is inside the affected range of the advisories above.
-- Abuse scenario: <file>:<line> — how this code reaches the flaw, or why it does not
-- Remediation: raise <package> to <version> and regenerate the lockfile.
+- Location: <lockfile> — <package>@<version> (direct | via <direct dependency> | transitive, parent not in output)
+- Advisories: <advisory id> (<CVE alias | no CVE>, CVSS <score> | <label> | unrated, <one-line flaw>); ...
+- Fixed in: <version> (same major | crosses a major) | no fix published for <advisory id>
+- Exploitation: KEV yes | no | not checked; EPSS <highest score> (<CVE>) | not scored | not checked | n/a
+- Reachability: reachable at <file>:<line> | confirmed not reachable — <what was checked> | unknown
+- Severity inputs: <start band> → <each adjustment applied>
+- Problem: the resolved version is inside the affected range of the advisories above.
+- Abuse scenario: <how this code reaches the flaw> | no first-party call site found
+- Remediation: <raise to the fixed version and regenerate the lockfile | update <direct dependency> or add an override | replace or remove>
 - OWASP guidance: Vulnerable Dependency Management Cheat Sheet
-- Confidence: High | Medium | Low — reachable | confirmed not reachable | unknown
+- Confidence: High | Medium | Low
 ```
 
-Severity follows the table in `known-vulnerabilities.md`; show the inputs (CVSS,
-KEV, EPSS, reachability) so the reader can recompute it.
+Severity follows the table in `known-vulnerabilities.md`.
 
 ## Verdict footer
 

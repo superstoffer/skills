@@ -13,7 +13,7 @@ into or out of scope.
 ## API surface → API Security Top 10:2023
 
 Activate `api-top10-2023.md` in addition to the backbone when the app exposes an
-API. Cues:
+API. Cues (patterns to give the `Grep` and `Glob` tools — not commands to run):
 
 ```bash
 grep -rniE "app\.(get|post|put|delete|patch)\(|@(Get|Post|Put|Delete|Patch|Controller)\(|router\.(get|post|route)|@app\.route|@RestController" src app 2>/dev/null

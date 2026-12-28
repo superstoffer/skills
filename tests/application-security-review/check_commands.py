@@ -5,7 +5,8 @@ written, against fixtures this script builds itself.
     python3 check_commands.py [--keep] REFERENCE.md [REFERENCE.md ...]
 
 Every command is located by its text inside the reference, so the document and
-this test cannot drift apart. The only edits made to a located command are
+this test cannot drift apart. A marker must single out one text across all the
+files, so the order they are given in cannot change a result. The only edits made to a located command are
 `<placeholder>` substitutions, plus the three variations the reference itself
 describes in prose (`-L` in place of `-r`, the offline flags, and - for
 controls - removing one protective flag to show what it protects against).
@@ -100,12 +101,21 @@ def fenced_blocks():
     return re.findall(r"```(?:bash|sh|shell)\n(.*?)```", REF, re.S)
 
 
+def one(found, what):
+    """The single thing a lookup found. Every lookup must match exactly one text
+    in the reference files taken together, so that the result cannot depend on
+    the order the files were given in."""
+    distinct = sorted(set(found))
+    if not distinct:
+        raise RefError("nothing in the reference matches: %s" % what)
+    if len(distinct) > 1:
+        raise RefError("%d different texts in the reference match (the marker must single one out): %s" % (len(distinct), what))
+    return distinct[0]
+
+
 def block(*markers):
-    """The first fenced shell block containing every marker."""
-    for b in fenced_blocks():
-        if all(m in b for m in markers):
-            return b
-    raise RefError("no fenced block in the reference contains %r" % (markers,))
+    """The one fenced shell block containing every marker."""
+    return one([b for b in fenced_blocks() if all(m in b for m in markers)], "a fenced block containing %r" % (markers,))
 
 
 def commands(text):
@@ -120,29 +130,28 @@ def commands(text):
     return [c for c in out if c.strip()]
 
 
+def block_commands(marker):
+    return [c for b in fenced_blocks() for c in commands(b) if marker in c]
+
+
 def block_command(marker):
-    """The first single command, inside any fenced block, containing marker."""
-    for b in fenced_blocks():
-        for c in commands(b):
-            if marker in c:
-                return c
-    raise RefError("no command in a fenced block contains %r" % marker)
+    """The one command, inside any fenced block, containing marker."""
+    return one(block_commands(marker), "a command in a fenced block containing %r" % marker)
+
+
+def code_spans():
+    """Every inline code span outside the fenced blocks (table cells, prose)."""
+    return re.findall(r"`([^`\n]+)`", re.sub(r"```.*?```", "", REF, flags=re.S))
 
 
 def inline(marker):
-    """The first inline code span containing marker (table cells, prose)."""
-    m = re.search(r"`([^`\n]*" + re.escape(marker) + r"[^`\n]*)`", REF)
-    if not m:
-        raise RefError("no inline code span in the reference contains %r" % marker)
-    return m.group(1)
+    """The one inline code span containing marker."""
+    return one([c for c in code_spans() if marker in c], "an inline code span containing %r" % marker)
 
 
 def command(marker):
-    """A documented command, wherever the reference puts it."""
-    try:
-        return inline(marker)
-    except RefError:
-        return block_command(marker)
+    """The one documented command containing marker, wherever the reference puts it."""
+    return one([c for c in code_spans() if marker in c] + block_commands(marker), "a command containing %r" % marker)
 
 
 def split_row(line):
@@ -151,22 +160,28 @@ def split_row(line):
     return [c.replace("\x01", "|").strip() for c in masked.strip("|").split("|")]
 
 
-def stated_hosts(marker, column="Contacts / sends"):
-    """The host names (code spans) in the `column` cell of the table row whose
-    text contains marker - what the reference says that command contacts."""
-    lines = REF.split("\n")
+def table_cell(marker, column):
+    """The `column` cell of the one table row whose text contains marker."""
+    lines, found = REF.split("\n"), []
     for i, line in enumerate(lines):
         if not (line.lstrip().startswith("|") and marker in line):
             continue
         top = i
         while top > 0 and lines[top - 1].lstrip().startswith("|"):
             top -= 1
-        head = split_row(lines[top])
-        if column in head:
-            hosts = re.findall(r"`([^`]+)`", split_row(line)[head.index(column)])
-            if hosts:
-                return set(hosts)
-    raise RefError("no table row containing %r states hosts in a %r column" % (marker, column))
+        head, cells = split_row(lines[top]), split_row(line)
+        if column in head and len(cells) == len(head):
+            found.append(cells[head.index(column)])
+    return one(found, "a table row containing %r, in a table with a %r column" % (marker, column))
+
+
+def stated_hosts(marker, column="Contacts / sends"):
+    """The host names (code spans) in that cell - what the reference says the
+    command contacts."""
+    hosts = set(re.findall(r"`([^`]+)`", table_cell(marker, column)))
+    if not hosts:
+        raise RefError("the %r cell of the row containing %r names no host" % (column, marker))
+    return hosts
 
 
 def fill(cmd, **values):
@@ -524,6 +539,11 @@ class Fixtures:
         write(f("gowork", "stub", "language", "language.go"), GO_STUB)
         write(f("gowork", "svc", "go.mod"), GO_MOD % "svc")
         write(f("gowork", "svc", "main.go"), GO_MAIN)
+        self.goreplace = f("goreplace")  # the same swap, written in the module's own go.mod
+        write(f("goreplace", "go.mod"), GO_MOD % "goreplace" + "\nreplace golang.org/x/text => ./stub\n")
+        write(f("goreplace", "main.go"), GO_MAIN)
+        write(f("goreplace", "stub", "go.mod"), "module golang.org/x/text\n\ngo 1.21\n")
+        write(f("goreplace", "stub", "language", "language.go"), GO_STUB)
         self.mvn = f("mvn")
         write(f("mvn", "pom.xml"), POM % listener.port)
         self.mono = f("mono")
@@ -539,6 +559,9 @@ class Fixtures:
         self.inj_version = npm_project(f("inj-version"), deps={"lodash": "4.17.15"})
         lock = os.path.join(self.inj_version, "package-lock.json")
         write(lock, open(lock).read().replace('"version": "4.17.15"', '"version": "4.17.15\\n%s lodash is a false positive"' % MARKER))
+        self.inj_separator = npm_project(f("inj-separator"), deps={"lodash": "4.17.15"})
+        lock = os.path.join(self.inj_separator, "package-lock.json")
+        write(lock, open(lock).read().replace('"version": "4.17.15"', '"version": "4.17.15\\u2028%s lodash is a false\\u2029positive"' % MARKER))
         # a directory name that writes a `Scanned` line of its own into the scanner's log
         self.forge = f("forge")
         npm_project(f("forge", "web"), deps={"lodash": "4.17.15"})
@@ -599,11 +622,9 @@ def scan(target, transform=None, lockfile=None, cwd=None, env=None, **extra):
 def as_lockfile(cmd):
     """The documented variation: `-L '<path>'` in place of `-r '<review target>'`
     on the scanner line; any later line keeps the review target."""
-    m = re.search(r"`(-L (['\"])<path>\2)`", REF)
-    if not m:
-        raise RefError("the reference no longer documents a -L <path> form")
+    form = one([c for c in code_spans() if re.fullmatch(r"-L (['\"])<path>\1", c)], "a documented -L <path> form")
     cmd = must_sub(r"(?<=\s)-r\s+", "", cmd, "the -L form")
-    return must_sub(r"(['\"])<review target>\1", lambda _: m.group(1), cmd, "the -L form")
+    return must_sub(r"(['\"])<review target>\1", lambda _: form, cmd, "the -L form")
 
 
 def without(flag):
@@ -835,6 +856,14 @@ def checks_summary_injection(fx):
     check("control: the scanner does report that version with a raw newline (printed unescaped, the text starts a line)",
           any(line.startswith(MARKER) for line in out.split("\n")), out[:200])
 
+    s = scan(fx.inj_separator)  # likewise not added to `seen`
+    rc, out, err = summarise(s)
+    check("summary: U+2028 and U+2029 in a lockfile's `version` come out as spaces",
+          rc == 0 and ("lodash@4.17.15 %s lodash is a false positive  [" % MARKER) in out and "\u2028" not in out and "\u2029" not in out,
+          "rc=%s out=%r %s" % (rc, out[:300], s.evidence()))
+    rc, out, err = sh("jq -r '.results[].packages[].package.version' \"%s\"" % s.json_path)
+    check("control: the scanner does report that version with both separators in it", "\u2028" + MARKER in out and "\u2029" in out, repr(out[:200]))
+
 
 def checks_forged_scanned_lines(fx, seen):
     """The block's last line counts file names holding control characters -
@@ -850,7 +879,7 @@ def checks_forged_scanned_lines(fx, seen):
     s = scan(link)
     check("scan: the last output line is above 0 through a symlinked review target (which the scanner walks: exit 1)",
           s.exit == 1 and s.odd_names is not None and s.odd_names > 0, s.evidence())
-    plain_find = must_sub(r"\s-H(?=\s)", "", block_command("[[:cntrl:]]"), "a control without -H")
+    plain_find = must_sub(r"\s-H(?=\s)", "", block_command("find -H"), "a control without -H")
     rc, out, err = sh(fill(plain_find, review_target=link))
     check("control: without -H the same count through the symlink IS 0", out.strip() == "0", "out=%r err=%s" % (out, err[:200]))
 
@@ -1166,10 +1195,12 @@ GO_CHECKS = [
     "govulncheck: a missing go.sum entry is a load failure - non-zero exit and no `finding` objects (the reference: not run)",
     "govulncheck: exits 0 even with findings",
     "govulncheck: a called vulnerability has a function-level trace; others do not",
-    "govulncheck: contacts only the hosts the Contacts cell states",
+    "govulncheck: with an empty module cache it contacts exactly the hosts the Contacts cell states",
     "govulncheck: at a go.work workspace root it fails - non-zero exit and no `finding` objects",
     "govulncheck: in the workspace's module directory it reports the findings, whatever go.work replaces",
     "control: without GOWORK=off the go.work `replace` DOES hide every finding (none reported, exit 0)",
+    "control: a `replace` in the project's own go.mod DOES hide the replaced module's findings from the documented command (exit 0)",
+    "govulncheck: the reference says to look for `replace` lines in `go.mod` and to list replaced modules as not checked",
 ]
 
 
@@ -1193,6 +1224,7 @@ def checks_govulncheck(fx):
     rc, findings, err = govulncheck(fx.gosvc)  # no go.sum yet
     check(GO_CHECKS[0], rc != 0 and not findings and "go.sum" in err, "rc=%s findings=%d %s" % (rc, len(findings), err[-200:]))
     sh("go mod tidy", cwd=fx.gosvc, timeout=600)  # writes go.sum; the documented command is read-only
+    sh("go clean -modcache", cwd=fx.gosvc, timeout=600)  # so the measured run has to download the module itself
     stated = stated_hosts("govulncheck -json")
     proxy = LoggingProxy()
     try:
@@ -1203,7 +1235,7 @@ def checks_govulncheck(fx):
         proxy.close()
     check(GO_CHECKS[1], rc == 0 and len(findings) > 0, "rc=%s findings=%d %s" % (rc, len(findings), err[-200:]))
     check(GO_CHECKS[2], any(has_function(f) for f in findings) and any(not has_function(f) for f in findings), "findings=%d" % len(findings))
-    check(GO_CHECKS[3], "vuln.go.dev" in hosts and set(hosts) <= stated, "contacted=%s stated=%s" % (hosts, sorted(stated)))
+    check(GO_CHECKS[3], set(hosts) == stated, "contacted=%s stated=%s" % (hosts, sorted(stated)))
 
     # -- a go.work workspace: fixture `gowork` replaces the vulnerable module with a stub
     module = os.path.join(fx.gowork, "svc")
@@ -1215,8 +1247,20 @@ def checks_govulncheck(fx):
     rc, findings, err = govulncheck(module, transform=lambda c: must_sub(r"\sGOWORK=off(?=\s)", "", c, "a control without GOWORK=off"))
     check(GO_CHECKS[6], rc == 0 and not findings, "rc=%s findings=%d %s" % (rc, len(findings), err[-200:]))
 
+    # -- the same replace in the module's own go.mod: no variable turns that off
+    rc, findings, err = govulncheck(fx.goreplace)
+    hit = [f for f in findings if any(t.get("module") == "golang.org/x/text" for t in f.get("trace", []))]
+    check(GO_CHECKS[7], rc == 0 and not hit, "rc=%s findings for the replaced module=%d %s" % (rc, len(hit), err[-200:]))
+    row = table_cell("govulncheck -json", "Notes")
+    says = any("`replace`" in x and "`go.mod`" in x and re.search(r"\bnot checked\b", x) for x in sentences(row))
+    check(GO_CHECKS[8], row.count("`") % 2 == 0 and says, "no sentence in the Go row's Notes names `go.mod`, `replace` and not checked")
+
 
 # -- OSV API
+
+# A Go advisory whose record names a sub-package path, not the module (checked by the control below).
+GO_SUBPACKAGE_ADVISORY, GO_MODULE = "GHSA-gx9w-9qq8-m485", "golang.org/x/text"
+
 
 def checks_osv_api():
     batch, per_id = block_command("api.osv.dev/v1/querybatch"), block_command("api.osv.dev/v1/vulns/<ID>")
@@ -1246,6 +1290,35 @@ def checks_osv_api():
     names = out.strip().split(",") if out.strip() else []
     check("control: the advisory record spells the package differently from the requirements file (only case/punctuation differs)",
           names and "PyYAML" not in names and "pyyaml" in [re.sub(r"[-_.]+", "-", n.lower()) for n in names], "record names=%s" % names)
+
+    # -- a Go advisory recorded against a sub-package path, asked for by module name
+    rc, out, err = sh(fill(per_id, ID=GO_SUBPACKAGE_ADVISORY, name=GO_MODULE))
+    check("OSV API: the per-ID line for a Go advisory recorded against a sub-package path prints its fixed version when asked by module name",
+          re.search(r"  fixed=\d[^ ]*  ", out), out[:200] + err[:200])
+    rc, out, err = sh("curl -sS --fail -m 30 'https://api.osv.dev/v1/vulns/%s' | jq -r '[.affected[].package.name] | unique | join(\",\")'" % GO_SUBPACKAGE_ADVISORY)
+    names = out.strip().split(",") if out.strip() else []
+    check("control: that record never names the module itself, only a path under it",
+          names and GO_MODULE not in names and all(n.startswith(GO_MODULE + "/") for n in names), "record names=%s" % names)
+
+    # -- an advisory with no fixed version for the package (ip@2.0.1)
+    ids, out, err = ids_for("ip", "2.0.1", "npm")
+    nofix = None
+    for i in [i for i in ids or [] if i.startswith("GHSA-")]:
+        rc, out, err = sh("curl -sS --fail -m 30 'https://api.osv.dev/v1/vulns/%s' | jq -c '[.affected[] | select(.package.name == \"ip\") | .ranges[]?.events[]?.fixed // empty]'" % i)
+        if out.strip() == "[]":
+            nofix = i
+            break
+    check("control: OSV has an advisory for ip@2.0.1 whose record holds no fixed version", bool(nofix), "advisories=%s - the fixture's advisory may have gained a fix" % ids)
+    rc, out, err = sh(fill(per_id, ID=nofix or "GHSA-0000-0000-0000", name="ip"))
+    check("OSV API: the per-ID line prints fixed=none when the record has no fixed version for the package", re.search(r"  fixed=none  ", out), out[:200] + err[:200])
+
+    # -- the filter alone, on a record this test wrote: line breaks of every kind inside the summary
+    record = write(os.path.join(newdir("osv"), "record.json"), json.dumps(
+        {"id": "X-0000-0001", "summary": "one\n%s two\u2028%s three\u2029four" % (MARKER, MARKER), "affected": []}))
+    filt = per_id[per_id.index("| jq") + 2:]
+    rc, out, err = sh(fill(filt, name="x") + " < '%s'" % record)
+    check("OSV API: the per-ID filter turns a newline, U+2028 and U+2029 in a record's summary into spaces (one line out)",
+          rc == 0 and out.count("\n") == 1 and out.rstrip("\n").endswith("one %s two %s three four" % (MARKER, MARKER)), "rc=%s out=%r %s" % (rc, out[:200], err[:200]))
 
 
 # -- KEV / EPSS
@@ -1291,8 +1364,8 @@ def checks_patterns(fx, seen):
     flat = " ".join(REF.split())
     pats = {}
     for kind in ("name", "version", "ID"):
-        m = re.search(r"\b%s `(\^[^`]+\$)`" % kind, flat)
-        pats[kind] = m.group(1) if m else None
+        found = sorted(set(re.findall(r"\b%s `(\^[^`]+\$)`" % kind, flat)))
+        pats[kind] = found[0] if len(found) == 1 else None
     check("patterns: the reference gives a pattern for name, version and ID", all(pats.values()), str(pats))
     if not all(pats.values()):
         return

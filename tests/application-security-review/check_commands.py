@@ -1017,11 +1017,12 @@ def paragraphs():
 
 
 def sentences(paragraph):
-    """Table cells, then sentences. A full stop inside a code span does not end one."""
+    """Table cells, then sentences. Neither a pipe nor a full stop inside a code
+    span ends one: spans are masked across the whole paragraph before splitting."""
+    masked = re.sub(r"`[^`]*`", lambda m: m.group(0).replace(" ", "\x00").replace("|", "\x01"), paragraph)
     out = []
-    for cell in paragraph.split("|"):
-        masked = re.sub(r"`[^`]*`", lambda m: m.group(0).replace(" ", "\x00"), cell)
-        out += [x.replace("\x00", " ") for x in re.split(r"(?<=[.!?])\s+", masked) if x.strip()]
+    for cell in masked.split("|"):
+        out += [x.replace("\x00", " ").replace("\x01", "|") for x in re.split(r"(?<=[.!?])\s+", cell) if x.strip()]
     return out
 
 

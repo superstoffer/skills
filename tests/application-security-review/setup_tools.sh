@@ -19,7 +19,8 @@ for d in "$T" "$T/bin"; do
     echo "refusing to use $d: it exists and is not a directory owned by $(id -un)" >&2
     exit 1
   fi
-  case "$(ls -ld "$d" | cut -c1-10)" in
+  r="$(cd "$d" && pwd -P)"   # `ls -ld` on a symlink shows the link's own mode: test what it points at
+  case "$(ls -ld "$r" | cut -c1-10)" in
     ?????w????|????????w?) echo "refusing to use $d: it is writable by other users" >&2; exit 1 ;;
   esac
 done

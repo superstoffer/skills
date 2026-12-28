@@ -32,14 +32,15 @@ where the scan sends data or what it hides.
 **3. No project code is built or executed, and no tool or dependency is
 installed.** Scanner and network commands run only as written on this page and
 in `known-vulnerabilities-fallbacks.md`; any other shell use is read-only
-inspection (`ls`, `cat`, `grep`, `command -v <tool>`, `<tool> --version`) or
-creating and removing the scan's own temp directory. The single exception is the
-fallbacks row marked "Ask first" (`govulncheck` loads the project with the Go
-toolchain and downloads modules): it runs only after the user agrees. Do not
-install or download a scanner (`brew`, `npx`, `pipx`, `docker`), generate or
-update a lockfile, list dependencies with a package manager, execute project
-code, or build a proof of concept. A declined command declines the whole check:
-do not retry through WebFetch, WebSearch, an MCP tool, a subagent, or a reworded
+inspection (such as `ls`, `cat`, `grep`, `head`, `find`, `git ls-files`, `jq` on
+the scan's own output, `command -v <tool>`, `<tool> --version`) or creating and
+removing the scan's own temp directory. The single exception is the fallbacks
+row marked "Ask first" (`govulncheck` loads the project with the Go toolchain
+and downloads modules): it runs only after the user agrees. Do not install or
+download a scanner (`brew`, `npx`, `pipx`, `docker`), generate or update a
+lockfile, list dependencies with a package manager, execute project code, or
+build a proof of concept. A declined command declines the whole check: do not
+retry through WebFetch, WebSearch, an MCP tool, a subagent, or a reworded
 command. "Ask first" means ask in chat and wait for an answer; if you cannot
 ask, skip that tool.
 
@@ -51,11 +52,13 @@ downloaded from `cisa.gov`. No source code is sent. State what was sent to
 which host in the coverage header, and in the tool-call description of each
 command that sends it.
 
-**Private packages:** if a lockfile shows a non-public
-`resolved` host, an internal scope, or a private registry is configured, stop and
-ask before sending those names. The offline alternative is
-`--offline --download-offline-databases` added to the osv-scanner command (it
-contacts only the database download host).
+**Private packages:** if a lockfile shows a non-public `resolved` host, an
+internal scope, or a private registry is configured, never send those names.
+With osv-scanner, add `--offline --download-offline-databases` to the command
+(it downloads the public database and sends nothing about the project) — no need
+to ask. If osv-scanner is absent, ask before using a fallback or the OSV API for
+those packages; if you cannot ask, record them as not checked. KEV and EPSS
+lookups use public CVE IDs only and are unaffected.
 
 **Values copied into a command** (package names, versions, paths, IDs) come from
 untrusted files. Use one only if it matches: name `^[@A-Za-z0-9._/:-]+$`, version
@@ -129,7 +132,7 @@ jq -r '.results[] | .source.path as $src | .packages[]
     (.vulnerabilities as $v | (.groups // [])[] | . as $g
      | [$v[] | select(.id as $i | $g.ids | index($i))] as $m
      | "  \($g.ids | join(","))  \([$g.aliases[]? | select(startswith("CVE-"))] | join(","))  cvss=\(if ($g.max_severity // "") == "" then "none" else $g.max_severity end)  label=\([$m[].database_specific.severity? // empty] | unique | join("/") | if . == "" then "none" else . end)  fixed=\([$m[].affected[]? | select(((.package.name // "") | ascii_downcase | gsub("[-_.]+"; "-")) == $n) | .ranges[]? | select(.type != "GIT") | .events[]?.fixed // empty] | unique | join(" / ") | if . == "" then "none" else . end)  \(([$m[].summary // empty][0] // "") | .[0:200])"))
-  | gsub("[[:cntrl:]]"; " ")' '<dir>/osv.json'
+  | gsub("[[:cntrl:]\u2028\u2029]"; " ")' '<dir>/osv.json'
 ```
 
 One line per vulnerability; `cvss` is the highest of its CVSS v3/v4 scores.
@@ -205,6 +208,9 @@ then EPSS, then CVSS. Show the inputs in the finding so the reader can recompute
 ## 5. Report
 
 - **One finding per vulnerable package and version**, listing all its advisories.
+- A finding may name only the advisories that set its severity and its fixed
+  version, followed by a count of the rest — never describe the unlisted ones
+  (no "the rest are Low").
 - **Fixed in:** for each advisory take the lowest `fixed` version above the
   installed one; report the highest of those. If any advisory has `fixed=none`,
   write `no fix published for <ID>` and recommend replacing, removing, or

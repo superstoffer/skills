@@ -53,16 +53,19 @@ isolation, including MCP access.
 
 **One step runs commands and uses the network.** The known-vulnerability check
 runs a scanner or calls the OSV API. It sends package names and versions (never
-source code) to `api.osv.dev` — or to `registry.npmjs.org`, `pypi.org` or
-`vuln.go.dev` when it falls back to an ecosystem tool — sends CVE IDs to
-`api.first.org` for EPSS, and downloads the KEV list from `cisa.gov`. The
-report's coverage header records what was sent to which host.
+source code) to `api.osv.dev` — or to `registry.npmjs.org` or `pypi.org`, or
+module paths to `vuln.go.dev` and `proxy.golang.org`, when it falls back to an
+ecosystem tool (`cargo-audit` only downloads its advisory database from
+`github.com`) — sends CVE IDs to `api.first.org` for EPSS, and downloads the KEV
+list from `cisa.gov`. The report's coverage header records what was sent to
+which host.
 
 No project code is built or executed, and no tool or dependency is installed.
 Scanner and network commands run only as written in
 `references/known-vulnerabilities.md` and
 `references/known-vulnerabilities-fallbacks.md`; any other shell use is
-read-only inspection (`ls`, `cat`, `grep`, `command -v <tool>`,
+read-only inspection (such as `ls`, `cat`, `grep`, `head`, `find`,
+`git ls-files`, `jq` on the scan's own output, `command -v <tool>`,
 `<tool> --version`) or creating and removing the scan's own temp directory. The
 one exception is the Go fallback: `govulncheck` loads the project with the Go
 toolchain and downloads modules, so the skill asks you first. The commands are

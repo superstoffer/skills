@@ -141,7 +141,6 @@ def command(marker):
 def fill(cmd, **values):
     """Replace `<placeholder>` tokens, literally, exactly as someone copying the
     template would. Keys use _ for spaces. Unfilled placeholders are an error."""
-    values.setdefault("n", "1")
     for key, value in values.items():
         cmd = cmd.replace("<%s>" % key.replace("_", " "), value)
     left = re.search(r"<[A-Za-z][A-Za-z0-9 ,._-]*>", cmd)
@@ -441,7 +440,9 @@ class Fixtures:
         self.nolock = f("nolock")
         write(f("nolock", "package.json"), '{"name":"fx","version":"1.0.0","dependencies":{"lodash":"4.17.15"}}\n')
         # lodash: prod, fixable. minimist: dev. ip: no fixed version published.
-        self.mix = npm_project(f("mix"), deps={"lodash": "4.17.15", "ip": "2.0.1"}, dev={"minimist": "1.2.0"})
+        # @babel/traverse: a scoped name. handlebars: advisories with a severity label but no CVSS score.
+        self.mix = npm_project(f("mix"), deps={"lodash": "4.17.15", "ip": "2.0.1", "@babel/traverse": "7.23.0", "handlebars": "4.0.5"},
+                               dev={"minimist": "1.2.0"})
         self.mal = npm_project(f("mal"), dev={"chalk": "5.6.1"})
         self.supp = npm_project(f("supp"), deps={"lodash": "4.17.15"})  # osv-scanner.toml is added by the test
         self.hid = npm_project(f("hid"), deps={"ms": "2.1.3"})
@@ -456,6 +457,8 @@ class Fixtures:
         write(f("pyinc", "sub", "other.txt"), "requests==2.19.1\n")
         self.pymark = f("pymark")
         write(f("pymark", "requirements.txt"), 'requests==2.19.1 ; python_version < "3"\nurllib3==1.24.1\n')
+        self.pynomark = f("pynomark")  # the same two pins without the marker
+        write(f("pynomark", "requirements.txt"), "requests==2.19.1\nurllib3==1.24.1\n")
         self.tf = f("tf")
         write(f("tf", "requirements.txt"), "tensorflow==2.4.0\n")
         self.rust = rust_project(f("rust"), alias=True)
@@ -707,6 +710,12 @@ def checks_summary(fx, seen):
           any(re.match(r"\d", v.group("cvss")) and re.match(r"\d", v.group("fixed")) for v in vulns("npm", "lodash@")), parsed["npm"][1][:400])
     check("summary[mix]: an advisory with no fixed version prints fixed=none (ip@2.0.1)",
           any(v.group("fixed") == "none" for v in vulns("mix", "ip@2.0.1")), parsed["mix"][1][-500:])
+    check("summary[mix]: a scoped name (@babel/traverse@7.23.0) is printed with its advisory and a fixed version",
+          any(re.match(r"\d", v.group("fixed")) for v in vulns("mix", "@babel/traverse@7.23.0  [")), parsed["mix"][1][:300])
+    unscored = [v for vs in parsed["mix"][2].values() for v in vs if v.group("cvss") == "none" and v.group("label") != "none"]
+    check("summary[mix]: an advisory with a severity label but no score prints cvss=none  label=<LABEL> (handlebars@4.0.5)",
+          any(re.match(r"(LOW|MODERATE|HIGH|CRITICAL)(/(LOW|MODERATE|HIGH|CRITICAL))*$", v.group("label")) for v in unscored),
+          "no line with cvss=none and a label - the fixture's advisories may have gained scores: " + parsed["mix"][1][:300])
     check("summary[python]: PyYAML (mixed case in the file) still gets a fixed version",
           any(re.match(r"\d", v.group("fixed")) for v in (block_of(parsed["python"][2], "PyYAML@") or block_of(parsed["python"][2], "pyyaml@") or [])),
           parsed["python"][1][:600])
@@ -942,8 +951,12 @@ PIP_CHECKS = [
     "pip-audit: a file containing only `-r sub/other.txt` yields zero dependencies and exit 0 - the include is dropped silently",
     "pip-audit: the included file, audited itself, does report its vulnerable pin",
     "pip-audit: a pinned line behind an environment marker is dropped - fewer dependencies than pinned lines",
+    "control: the same pin without the marker IS audited and reported vulnerable",
 ]
-PIP_TEXT_CHECK = "pip-audit: the reference states that `-r` lines are dropped and that fewer `dependencies` than pinned lines means not checked"
+PIP_TEXT_CHECKS = [
+    "pip-audit: the reference says `-r` includes are dropped (ignored, skipped, not followed)",
+    "pip-audit: the reference says fewer `dependencies` than pinned lines means not checked",
+]
 
 
 def pip_documented(project, name="requirements.txt"):
@@ -965,14 +978,37 @@ def checks_pip(fx):
     check(PIP_CHECKS[3], rc == 1 and deps(j) and len(deps(j)) == 1 and deps(j)[0].get("vulns"), "rc=%s %s" % (rc, out[:200]))
     rc, j, out, err = pip_documented(fx.pymark)
     pinned = len(re.findall(r"==", open(os.path.join(fx.pymark, "requirements.txt")).read()))
-    check(PIP_CHECKS[4], deps(j) is not None and 0 < len(deps(j)) < pinned, "pinned lines=%d dependencies=%s" % (pinned, deps(j) and len(deps(j))))
+    names = [d.get("name") for d in deps(j) or []]
+    check(PIP_CHECKS[4], deps(j) is not None and 0 < len(deps(j)) < pinned and "requests" not in names, "pinned lines=%d dependencies=%s" % (pinned, names))
+    rc, j, out, err = pip_documented(fx.pynomark)
+    plain = {d.get("name"): d.get("vulns") for d in deps(j) or []}
+    check(PIP_CHECKS[5], len(plain) == pinned and plain.get("requests"), "dependencies=%s requests vulns=%s" % (sorted(plain), bool(plain.get("requests"))))
+
+
+def paragraphs():
+    """The reference as paragraphs (a table row counts as one), whitespace flattened."""
+    out = []
+    for chunk in re.split(r"\n[ \t]*\n", REF):
+        rows = [line for line in chunk.split("\n") if line.lstrip().startswith("|")]
+        rest = [line for line in chunk.split("\n") if not line.lstrip().startswith("|")]
+        out += rows + (["\n".join(rest)] if rest else [])
+    return [" ".join(p.split()) for p in out]
 
 
 def checks_pip_text():
-    flat = " ".join(REF.split())
-    says_dropped = re.search(r"`-r`[^.|]{0,160}\b(dropped|ignored|skipped|not followed)\b", flat)
-    says_fewer = re.search(r"\bfewer `?dependencies`?[^.|]{0,120}\bnot checked\b", flat)
-    check(PIP_TEXT_CHECK, says_dropped and says_fewer, "mentions -r lines being dropped: %s; mentions the fewer-dependencies rule: %s" % (bool(says_dropped), bool(says_fewer)))
+    """Wording may change; what must be said, in a paragraph about pip-audit:
+    (a) `-r` includes are dropped, (b) fewer `dependencies` than pinned lines = not checked."""
+    about_pip = [p for p in paragraphs() if "pip-audit" in p]
+    dropped = re.compile(r"\b(drop(s|ped)?|ignore[sd]?|skip(s|ped)?|not follow(ed)?|(does not|doesn't|never) follows?|not read|not audited)\b", re.I)
+    says_dropped = False
+    for p in about_pip:
+        prose = re.sub(r"`pip-audit [^`]*`", " ", p)  # the command's own `-r` flag does not count
+        if re.search(r"(?<![\w-])-r(?![\w-])", prose) and dropped.search(prose):
+            says_dropped = True
+    fewer = re.compile(r"\bfewer\b.*?\bthan\b.*?\blines\b.*?\bnot checked\b", re.I)
+    says_fewer = any(fewer.search(p) and re.search(r"\bdependencies\b", p) for p in about_pip)
+    check(PIP_TEXT_CHECKS[0], says_dropped, "no paragraph about pip-audit mentions `-r` (outside the command itself) together with dropped/ignored/skipped/not followed")
+    check(PIP_TEXT_CHECKS[1], says_fewer, "no paragraph about pip-audit says: fewer `dependencies` ... than ... lines ... not checked")
 
 
 # -- govulncheck (not runnable where this suite was written: Go was not installed)
@@ -1088,9 +1124,10 @@ def checks_patterns(fx, seen):
             real["ID"] |= {v["id"] for v in p.get("vulnerabilities", [])}
             real["ID"] |= {a for g in p.get("groups", []) for a in g.get("aliases", []) if a.startswith("CVE-")}
     bad = {k: rejected(k, sorted(v)) for k, v in real.items()}
-    check("patterns: accept every package name (%d), version (%d) and advisory ID (%d) the scanner printed for these fixtures"
+    check("patterns: accept every package name (%d, one of them scoped), version (%d) and advisory ID (%d) the scanner printed for these fixtures"
           % tuple(len(real[k]) for k in ("name", "version", "ID")),
-          all(len(v) >= 5 for v in real.values()) and not any(bad.values()), "rejected real values: %s" % {k: v[:5] for k, v in bad.items() if v})
+          all(len(v) >= 5 for v in real.values()) and any(n.startswith("@") for n in real["name"]) and not any(bad.values()),
+          "rejected real values: %s; names=%s" % ({k: v[:5] for k, v in bad.items() if v}, sorted(real["name"])))
     hostile = {
         "name": ["$(touch PWNED)", "`touch PWNED`", "a;b", "a b", "a|b", 'a"b', "a'b", "a&b", "a>b", "lodash\\"],
         "version": ["1.0;id", "1.0 || id", "$(id)", "1.0'", '1.0"', "^1.0.0", ">=1.0"],

@@ -13,13 +13,14 @@ was not in scope.
 Frameworks applied: ASVS 5.0; OWASP Top 10:2025[; API Security Top 10:2023 — API surface detected]
 Mode: Standard | Dependency check only | Deep (WSTG test plan appended)
 Scope: <files / modules / feature reviewed>
-Known-vulnerability check: <tool and version>; scanned <lockfiles>; sent <package names and versions | nothing project-specific> to <host(s)>[, CVE IDs to api.first.org]; queried <date>; KEV <feed date | not checked | n/a>; EPSS <date | not checked | n/a> [— direct dependencies only | transitive not checked for <file> | not scanned: <lockfile>]
-                         | not run — <reason>
+Known-vulnerability check: <tool and version>; scanned <lockfiles>; sent <package names and versions | module paths | nothing project-specific> to <host(s)>[, advisory IDs to api.osv.dev][, CVE IDs to api.first.org]; queried <date>; KEV <feed date | not checked | n/a>; EPSS <date | not checked | n/a> [— direct dependencies only | transitive not checked for <file> | not scanned: <lockfile>]
+                         | not run — <reason>[; sent <…> to <host(s)> before it failed]
                          | n/a — no dependencies
 ```
 
 The last line is always present, in one of its three forms. "Not run" is an
-honest result; an absent line reads as "checked and clean".
+honest result; an absent line reads as "checked and clean". A scan that sent
+data and then failed still records what was sent.
 
 ## Finding block (repeat, most severe first)
 
@@ -59,8 +60,8 @@ cite the chapter (`Vx`) — never invent a requirement number.
 
 ## Dependency finding (known vulnerability)
 
-The same block, one per vulnerable **package**, with these lines. Every ID,
-version, and score is copied from this session's command output; a field the
+A block of its own, one per vulnerable **package** (no `Problem` line). Every
+ID, version, and score is copied from this session's command output; a field the
 output does not contain is written `not in output`. The template deliberately
 contains no real advisory IDs, so nothing in it can be mistaken for scan output.
 
@@ -71,9 +72,9 @@ contains no real advisory IDs, so nothing in it can be mistaken for scan output.
 - Advisories: <advisory id> (<CVE alias | no CVE>, CVSS <score> | <label> | unrated, <one-line flaw>); ...
 - Fixed in: <version> (same major | crosses a major) | no fix published for <advisory id>
 - Exploitation: KEV yes | no | not checked | n/a; EPSS <highest score> (<CVE>) | not scored | not checked | n/a
-- Reachability: called at <file>:<line> | no first-party call found — <what was searched> | not checked
-- Severity inputs: <highest CVSS | label | unrated> → <band>[; EPSS <score> → up][; dev-only → down][; KEV → Critical][; MAL- → Critical]
-- Abuse scenario: <how this code reaches the flaw> | no first-party call site found
+- Reachability: called at <file>:<line> | no first-party call found — searched <what> | not checked
+- Severity inputs: <CVSS score or label of the advisory that sets the band | unrated> → <band>[; EPSS <score> → up][; dev-only → down][; KEV → Critical][; MAL- → Critical]
+- Abuse scenario: <how this code reaches the flaw> | no first-party call found | not assessed — reachability not checked
 - Remediation: <raise to the fixed version and regenerate the lockfile | update <direct dependency> or add an override | replace or remove>
 - OWASP guidance: Vulnerable Dependency Management Cheat Sheet
 - Confidence: High | Medium | Low

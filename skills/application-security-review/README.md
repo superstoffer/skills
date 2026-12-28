@@ -62,13 +62,16 @@ No project code is built or executed, and no tool or dependency is installed.
 Scanner and network commands run only as written in
 `references/known-vulnerabilities.md` and
 `references/known-vulnerabilities-fallbacks.md`; any other shell use is
-read-only inspection (`ls`, `cat`, `grep`) or creating and removing the scan's
-own temp directory. The commands are written so that project files (`.npmrc`,
-`pom.xml`, `osv-scanner.toml`, `.cargo/config.toml`) cannot redirect or silence
-the scan. The skill does not pre-approve them; whether Claude Code asks first
-depends on your permission mode. If you approve, approve the specific command —
-an "always allow" for `curl` permits any upload. Decline, and the review
-continues with the check reported as not run.
+read-only inspection (`ls`, `cat`, `grep`, `command -v <tool>`,
+`<tool> --version`) or creating and removing the scan's own temp directory. The
+one exception is the Go fallback: `govulncheck` loads the project with the Go
+toolchain and downloads modules, so the skill asks you first. The commands are
+written so that project files (`.npmrc`, `pom.xml`, `osv-scanner.toml`,
+`.cargo/config.toml`) cannot redirect or silence the scan. The skill does not
+pre-approve them; whether Claude Code asks first depends on your permission
+mode. If you approve, approve the specific command — an "always allow" for
+`curl` permits any upload. Decline, and the review continues with the check
+reported as not run.
 
 ## Verified frameworks
 

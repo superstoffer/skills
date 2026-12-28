@@ -164,23 +164,24 @@ curl -sS --fail -m 30 'https://api.first.org/data/v1/epss?cve=<CVE,CVE,...>' \
 
 - No `KEV as of` line, or no EPSS output: that lookup failed — write
   `not checked`, never `no`.
-- A CVE missing from the EPSS output is `not scored`; an advisory with no CVE
-  alias is `n/a`.
+- A CVE missing from the EPSS output is `not scored`. An advisory with no CVE
+  alias is `n/a` for both KEV and EPSS; when no CVE was found at all, both are
+  `n/a` in the coverage header.
 - KEV lists CVEs that have been exploited; not being listed is not evidence of
   safety. EPSS is the estimated probability (0–1) of exploitation in the next 30
   days.
 
 ## 3. Note reachability
 
-Reachability is reported; it never changes severity. For each package with a
-full finding, `Grep` first-party source for the package and for any function
-the advisory text names. Write one of:
+Reachability is reported; it never changes severity. For each **direct** package
+with a full finding, `Grep` first-party source for the package and for any
+function the advisory text names. Write one of:
 
 - `called at <file>:<line>` — use it in the abuse scenario.
 - `no first-party call found — searched <what>`. Never write "not reachable"
   or "not affected": library functions call each other internally, and that
   cannot be traced without installing the package.
-- `not checked` — transitive packages and table rows.
+- `not checked` — transitive packages.
 
 For Go, a `govulncheck` trace may be quoted as printed. Judge by reading —
 never by installing the package or running a payload.
@@ -213,7 +214,7 @@ then EPSS, then CVSS. Show the inputs in the finding so the reader can recompute
   recommend updating that dependency or adding an override — do not guess which
   parent version carries the fix.
 - More than ten vulnerable packages: full findings for Critical only; all others
-  in one table, most severe first (`package@version | severity | advisories |
-  fixed in | KEV / EPSS`). Name every High package in the verdict footer's
-  Blockers or Recommended hardening line.
+  in one table, most severe first (`package@version (direct | via <parent>) |
+  severity | advisories | fixed in | KEV / EPSS`). Name every High package in the
+  verdict footer's Blockers or Recommended hardening line.
 - Format and coverage-header line: `report-format.md`.

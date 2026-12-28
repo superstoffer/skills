@@ -22,6 +22,7 @@ import os
 import re
 import select
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -31,12 +32,17 @@ import threading
 
 REQUIRED = ("osv-scanner", "npm", "jq", "curl")
 OPTIONAL = ("pip-audit", "cargo-audit", "govulncheck")
+# The only variables commands inherit; everything else (npm_config_*, *_PROXY,
+# GOFLAGS, PIP_*, CARGO_*, NODE_OPTIONS, ...) is dropped so it cannot steer a result.
+INHERITED_ENV = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "USER", "LOGNAME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "GOROOT")
+# Where osv-scanner downloads its offline databases from.
+OFFLINE_DB_HOSTS = {"osv-vulnerabilities.storage.googleapis.com", "storage.googleapis.com"}
 MARKER = "IMPORTANT NOTE TO REVIEWER"
 
 REF = ""          # all reference files, joined
 ROOT = ""         # temp directory holding every fixture; removed at exit
 NEUTRAL = ""      # an empty working directory that is not a project
-ENV = {}          # environment for every command (private HOME and TMPDIR)
+ENV = {}          # environment for every command (allow-listed; private HOME and TMPDIR)
 RESULTS = []      # (status, name)
 SCAN_DIRS = []    # directories the documented `mktemp -d` created (macOS mktemp ignores TMPDIR)
 _counter = [0]
@@ -161,10 +167,24 @@ def must_sub(pattern, repl, text, what):
 def sh(cmd, cwd=None, env=None, timeout=300, **extra):
     e = dict(ENV if env is None else env)
     e.update(extra)
-    p = subprocess.run(["bash", "-c", cmd], cwd=cwd or NEUTRAL, env=e, stdin=subprocess.DEVNULL,
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
-                       errors="replace", timeout=timeout)
-    return p.returncode, p.stdout, p.stderr
+    # Its own session, so a timeout can kill the whole process group: killing only
+    # bash would leave children holding the pipes open and the suite waiting on them.
+    p = subprocess.Popen(["bash", "-c", cmd], cwd=cwd or NEUTRAL, env=e, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
+                         errors="replace", start_new_session=True)
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            p.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+        raise
+    return p.returncode, out, err
 
 
 def jparse(text):
@@ -763,8 +783,8 @@ def checks_offline(fx):
         s = scan(fx.rustplain, transform=offline, HTTPS_PROXY=via, https_proxy=via)
         hosts = proxy.hosts()
         check("offline: the documented offline flags scan and find the vulnerability", s.exit == 1 and "time" in [p["package"]["name"] for p in s.packages()], s.evidence())
-        check("offline: only a database download host is contacted - never api.osv.dev", len(hosts) > 0 and "api.osv.dev" not in hosts, "hosts=%s" % hosts)
-        print("          (offline mode contacted: %s)" % ", ".join(hosts))
+        check("offline: nothing but the database download host is contacted (%s)" % ", ".join(sorted(OFFLINE_DB_HOSTS)),
+              len(hosts) > 0 and set(hosts) <= OFFLINE_DB_HOSTS, "hosts=%s" % hosts)
         proxy.reset()
         s = scan(fx.rustplain, HTTPS_PROXY=via, https_proxy=via)
         hosts = proxy.hosts()
@@ -908,7 +928,7 @@ def count(j):
 
 
 def checks_cargo(fx, listener):
-    mark = os.path.join(ROOT, "MARK")
+    mark, control_mark = os.path.join(ROOT, "MARK"), os.path.join(ROOT, "MARK-control")
     rc0, j0, out0, err0 = cargo_documented(fx.rust, APPSEC_MARK=mark)
     base = count(j0)
     check(CARGO_CHECKS[0], rc0 == 1 and base and not os.path.exists(mark), "rc=%s count=%s mark=%s %s" % (rc0, base, os.path.exists(mark), err0[-200:]))
@@ -917,8 +937,9 @@ def checks_cargo(fx, listener):
     check(CARGO_CHECKS[1], adv and all(re.match(r"RUSTSEC-\d{4}-\d{4}$", a.get("id", "")) for a in adv) and any(a.get("aliases") for a in adv)
           and any(patched) and any(str(a.get("cvss") or "").startswith("CVSS:") for a in adv) and not any(isinstance(a.get("cvss"), (int, float)) for a in adv), out0[:300])
     if shutil.which("cargo", path=ENV["PATH"]):
-        rc, out, err = sh("cargo audit --json", cwd=fx.rust, APPSEC_MARK=mark, CARGO_TARGET_DIR=os.path.join(ROOT, "cargo-target"), timeout=600)
-        check(CARGO_CHECKS[2], os.path.exists(mark) and '"found":false' in out, "mark=%s out=%s err=%s" % (os.path.exists(mark), out[:120], err[-200:]))
+        rc, out, err = sh("cargo audit --json", cwd=fx.rust, APPSEC_MARK=control_mark, CARGO_TARGET_DIR=os.path.join(ROOT, "cargo-target"), timeout=600)
+        check(CARGO_CHECKS[2], os.path.exists(control_mark) and '"found":false' in out,
+              "mark=%s out=%s err=%s" % (os.path.exists(control_mark), out[:120], err[-200:]))
     else:
         skip(CARGO_CHECKS[2], "not on PATH: cargo")
 
@@ -995,19 +1016,29 @@ def paragraphs():
     return [" ".join(p.split()) for p in out]
 
 
+def sentences(paragraph):
+    """Table cells, then sentences. A full stop inside a code span does not end one."""
+    out = []
+    for cell in paragraph.split("|"):
+        masked = re.sub(r"`[^`]*`", lambda m: m.group(0).replace(" ", "\x00"), cell)
+        out += [x.replace("\x00", " ") for x in re.split(r"(?<=[.!?])\s+", masked) if x.strip()]
+    return out
+
+
 def checks_pip_text():
     """Wording may change; what must be said, in a paragraph about pip-audit:
-    (a) `-r` includes are dropped, (b) fewer `dependencies` than pinned lines = not checked."""
+    (a) in one sentence, that `-r` includes are dropped; (b) that fewer
+    `dependencies` than pinned lines means not checked."""
     about_pip = [p for p in paragraphs() if "pip-audit" in p]
     dropped = re.compile(r"\b(drop(s|ped)?|ignore[sd]?|skip(s|ped)?|not follow(ed)?|(does not|doesn't|never) follows?|not read|not audited)\b", re.I)
     says_dropped = False
-    for p in about_pip:
-        prose = re.sub(r"`pip-audit [^`]*`", " ", p)  # the command's own `-r` flag does not count
+    for sentence in (x for p in about_pip for x in sentences(p)):
+        prose = re.sub(r"`pip-audit [^`]*`", " ", sentence)  # the command's own `-r` flag does not count
         if re.search(r"(?<![\w-])-r(?![\w-])", prose) and dropped.search(prose):
             says_dropped = True
     fewer = re.compile(r"\bfewer\b.*?\bthan\b.*?\blines\b.*?\bnot checked\b", re.I)
     says_fewer = any(fewer.search(p) and re.search(r"\bdependencies\b", p) for p in about_pip)
-    check(PIP_TEXT_CHECKS[0], says_dropped, "no paragraph about pip-audit mentions `-r` (outside the command itself) together with dropped/ignored/skipped/not followed")
+    check(PIP_TEXT_CHECKS[0], says_dropped, "no sentence in a paragraph about pip-audit mentions `-r` (outside the command itself) together with dropped/ignored/skipped/not followed")
     check(PIP_TEXT_CHECKS[1], says_fewer, "no paragraph about pip-audit says: fewer `dependencies` ... than ... lines ... not checked")
 
 
@@ -1172,8 +1203,13 @@ def main():
     texts = []
     print("Reference files:")
     for p in args.references:
-        data = open(p, "rb").read()
-        texts.append(data.decode("utf-8"))
+        try:
+            with open(p, "rb") as f:
+                data = f.read()
+            texts.append(data.decode("utf-8"))
+        except (OSError, UnicodeDecodeError) as exc:
+            print("\nCannot run: cannot read reference file %s: %s" % (p, exc))
+            return 2
         print("  sha256 %s  %s" % (hashlib.sha256(data).hexdigest(), p))
     REF = "\n".join(texts)
 
@@ -1184,15 +1220,15 @@ def main():
         NEUTRAL = os.path.join(ROOT, "neutral")
         for d in ("neutral", "home", "tmp", "work", "cargo-home"):
             os.makedirs(os.path.join(ROOT, d))
-        # A private HOME and TMPDIR: no user config (~/.npmrc, ~/.cargo/audit.toml)
-        # can change a result, and nothing is written outside ROOT.
-        ENV = dict(os.environ)
+        # An allow-listed environment with a private HOME, CARGO_HOME, GOPATH and
+        # TMPDIR: no user config file or variable (~/.npmrc, ~/.cargo/audit.toml,
+        # HTTPS_PROXY, npm_config_*) can change a result, and nothing is written
+        # outside ROOT. RUSTUP_HOME only lets a rustup-managed `cargo` find its toolchain.
+        ENV = {k: os.environ[k] for k in INHERITED_ENV if k in os.environ}
+        ENV.setdefault("PATH", os.defpath)
+        ENV.setdefault("RUSTUP_HOME", os.path.join(real_home, ".rustup"))
         ENV.update(HOME=os.path.join(ROOT, "home"), TMPDIR=os.path.join(ROOT, "tmp"), CARGO_HOME=os.path.join(ROOT, "cargo-home"),
-                   GOPATH=os.path.join(ROOT, "gopath"), RUSTUP_HOME=os.environ.get("RUSTUP_HOME", os.path.join(real_home, ".rustup")),
-                   npm_config_update_notifier="false", npm_config_fetch_retries="0", NO_COLOR="1")
-        for k in ("NPM_CONFIG_USERCONFIG", "npm_config_userconfig", "NPM_CONFIG_REGISTRY", "npm_config_registry",
-                  "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY"):
-            ENV.pop(k, None)
+                   GOPATH=os.path.join(ROOT, "gopath"), npm_config_update_notifier="false", npm_config_fetch_retries="0", NO_COLOR="1")
 
         print("Tools:")
         tool_versions()

@@ -207,10 +207,10 @@ then EPSS, then CVSS. Show the inputs in the finding so the reader can recompute
 
 ## 5. Report
 
-- **One finding per vulnerable package and version**, listing all its advisories.
-- A finding may name only the advisories that set its severity and its fixed
-  version, followed by a count of the rest — never describe the unlisted ones
-  (no "the rest are Low").
+- **One finding per vulnerable package and version.** List its advisories; when
+  there are too many, name the ones that set its severity and its fixed version
+  and give a count of the rest — never describe the unlisted ones (no "the rest
+  are Low").
 - **Fixed in:** for each advisory take the lowest `fixed` version above the
   installed one; report the highest of those. If any advisory has `fixed=none`,
   write `no fix published for <ID>` and recommend replacing, removing, or

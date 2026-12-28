@@ -1,7 +1,7 @@
 # Known vulnerabilities: fallback commands
 
 For when `osv-scanner` is not installed: use the ecosystem's own tool, exactly
-as written. The three rules, the value patterns and the private-package stop in
+as written. The three rules, the value patterns and the private-package rule in
 `known-vulnerabilities.md` apply here; a row's "Contacts / sends" is what to
 state for that tool. `<project>` is the directory holding the manifest and
 lockfile; `<dir>` is a new directory from `mktemp -d` (`rm -rf` it when the

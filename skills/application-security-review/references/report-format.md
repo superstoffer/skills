@@ -13,7 +13,7 @@ was not in scope.
 Frameworks applied: ASVS 5.0; OWASP Top 10:2025[; API Security Top 10:2023 — API surface detected]
 Mode: Standard | Dependency check only | Deep (WSTG test plan appended)
 Scope: <files / modules / feature reviewed>
-Known-vulnerability check: <tool and version>; scanned <lockfiles>; sent package names and versions to <host>[, CVE IDs to api.first.org]; queried <date>; KEV <feed date | not checked | n/a>; EPSS <date | not checked | n/a> [— direct dependencies only | transitive not checked for <file> | not scanned: <lockfile>]
+Known-vulnerability check: <tool and version>; scanned <lockfiles>; sent <package names and versions | nothing project-specific> to <host(s)>[, CVE IDs to api.first.org]; queried <date>; KEV <feed date | not checked | n/a>; EPSS <date | not checked | n/a> [— direct dependencies only | transitive not checked for <file> | not scanned: <lockfile>]
                          | not run — <reason>
                          | n/a — no dependencies
 ```
@@ -70,9 +70,9 @@ contains no real advisory IDs, so nothing in it can be mistaken for scan output.
 - Location: <lockfile> — <package>@<version> (direct | via <direct dependency> | transitive, parent not in output)
 - Advisories: <advisory id> (<CVE alias | no CVE>, CVSS <score> | <label> | unrated, <one-line flaw>); ...
 - Fixed in: <version> (same major | crosses a major) | no fix published for <advisory id>
-- Exploitation: KEV yes | no | not checked; EPSS <highest score> (<CVE>) | not scored | not checked | n/a
+- Exploitation: KEV yes | no | not checked | n/a; EPSS <highest score> (<CVE>) | not scored | not checked | n/a
 - Reachability: called at <file>:<line> | no first-party call found — <what was searched> | not checked
-- Severity inputs: <highest CVSS | label | unrated> → <band>[; EPSS <score> → up][; dev-only → down][; KEV → Critical]
+- Severity inputs: <highest CVSS | label | unrated> → <band>[; EPSS <score> → up][; dev-only → down][; KEV → Critical][; MAL- → Critical]
 - Abuse scenario: <how this code reaches the flaw> | no first-party call site found
 - Remediation: <raise to the fixed version and regenerate the lockfile | update <direct dependency> or add an override | replace or remove>
 - OWASP guidance: Vulnerable Dependency Management Cheat Sheet

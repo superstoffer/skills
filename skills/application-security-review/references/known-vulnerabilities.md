@@ -183,8 +183,9 @@ function the advisory text names. Write one of:
   cannot be traced without installing the package.
 - `not checked` — transitive packages.
 
-For Go, a `govulncheck` trace may be quoted as printed. Judge by reading —
-never by installing the package or running a payload.
+For Go, a `govulncheck` trace may be quoted as printed, for direct and
+transitive modules alike. Judge by reading — never by installing the package or
+running a payload.
 
 ## 4. Set severity and order
 
@@ -214,7 +215,7 @@ then EPSS, then CVSS. Show the inputs in the finding so the reader can recompute
   recommend updating that dependency or adding an override — do not guess which
   parent version carries the fix.
 - More than ten vulnerable packages: full findings for Critical only; all others
-  in one table, most severe first (`package@version (direct | via <parent>) |
-  severity | advisories | fixed in | KEV / EPSS`). Name every High package in the
-  verdict footer's Blockers or Recommended hardening line.
+  in one table, most severe first (`package@version (direct | via <parent> |
+  transitive) | severity | advisories | fixed in | KEV / EPSS`). Name every High
+  package in the verdict footer's Blockers or Recommended hardening line.
 - Format and coverage-header line: `report-format.md`.

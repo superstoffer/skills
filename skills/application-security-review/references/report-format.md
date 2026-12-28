@@ -13,7 +13,7 @@ was not in scope.
 Frameworks applied: ASVS 5.0; OWASP Top 10:2025[; API Security Top 10:2023 — API surface detected]
 Mode: Standard | Dependency check only | Deep (WSTG test plan appended)
 Scope: <files / modules / feature reviewed>
-Known-vulnerability check: <tool and version>; scanned <lockfiles>; sent <package names and versions | module paths | nothing project-specific> to <host(s)>[, advisory IDs to api.osv.dev][, CVE IDs to api.first.org]; queried <date>; KEV <feed date | not checked | n/a>; EPSS <date | not checked | n/a> [— direct dependencies only | transitive not checked for <file> | not scanned: <lockfile>]
+Known-vulnerability check: <tool and version>; scanned <lockfiles>; sent <package names and versions | module paths | nothing project-specific> to <host(s)>[, advisory IDs to api.osv.dev][, CVE IDs to api.first.org]; queried <date>; KEV <feed date | not checked | n/a>; EPSS <date | not checked | n/a> [— direct dependencies only | transitive not checked for <file> | not checked: <lockfile, package or file, with the reason>]
                          | not run — <reason>[; sent <…> to <host(s)> before it failed]
                          | n/a — no dependencies
 ```
@@ -73,9 +73,10 @@ contains no real advisory IDs, so nothing in it can be mistaken for scan output.
 - Fixed in: <version> (same major | crosses a major) | no fix published for <advisory id>
 - Exploitation: KEV yes | no | not checked | n/a; EPSS <highest score> (<CVE>) | not scored | not checked | n/a
 - Reachability: called at <file>:<line> | no first-party call found — searched <what> | not checked
+[- Suppressed by project: <reason from osv-scanner.toml, quoted as the project's unverified claim>]
 - Severity inputs: <CVSS score or label of the advisory that sets the band | unrated> → <band>[; EPSS <score> → up][; dev-only → down][; KEV → Critical][; MAL- → Critical]
 - Abuse scenario: <how this code reaches the flaw> | no first-party call found | not assessed — reachability not checked
-- Remediation: <raise to the fixed version and regenerate the lockfile | update <direct dependency> or add an override | replace or remove>
+- Remediation: <raise to the fixed version and regenerate the lockfile | update <direct dependency> or add an override | replace or remove | remove it and treat secrets on machines that installed it as exposed (MAL-)>
 - OWASP guidance: Vulnerable Dependency Management Cheat Sheet
 - Confidence: High | Medium | Low
 ```

@@ -1,15 +1,18 @@
 # Known vulnerabilities: fallback commands
 
 For when `osv-scanner` is not installed: use the ecosystem's own tool, exactly
-as written, with `<dir>` a new directory from `mktemp -d` (`rm -rf` it when the
+as written. The three rules, the value patterns and the private-package stop in
+`known-vulnerabilities.md` apply here; a row's "Contacts / sends" is what gets
+disclosed for that tool. `<project>` is the directory holding the manifest and
+lockfile; `<dir>` is a new directory from `mktemp -d` (`rm -rf` it when the
 review ends). Exit 1 means "findings" *or* "error" — read the output.
 
 | Ecosystem | Command | Contacts / sends | Notes |
 |---|---|---|---|
 | npm | `cp '<project>/package.json' '<project>/package-lock.json' '<dir>/' && cd '<dir>' && npm audit --json --registry=https://registry.npmjs.org/` | `registry.npmjs.org` — package names and versions | Run on the copy, never in the project: a project `.npmrc` can forge a clean result, leak environment variables, or proxy the query. Needs `package-lock.json`: a failed `cp` or `ENOLOCK` means not run — do not follow its suggestion to create one. Gives GHSA URLs, CVSS scores, `isDirect`, and `fixAvailable` |
 | Rust | `cd '<dir>' && cargo-audit audit --json --no-yanked --file '<absolute path>/Cargo.lock'` | `github.com` — nothing project-specific (database download) | Run outside the project: a project `.cargo/audit.toml` can ignore advisories or redirect the database. Call the `cargo-audit` binary: `cargo audit` can be redirected by an `[alias]` in a project `.cargo/config.toml` to build and run the project. Without `--no-yanked`, crate names go to `index.crates.io`. Gives RUSTSEC IDs, aliases, patched versions, and a CVSS vector (no score) |
-| Python | `pip-audit -r '<file>' --no-deps --disable-pip -f json` | `pypi.org` — package names and versions | Exact pins only. `-r`/`-c` lines, `;` environment markers and URL requirements are dropped silently: audit each included file itself, and treat fewer `dependencies` in the output than pinned lines in the file as not checked. Never run plain `pip-audit`: it resolves dependencies and can execute `setup.py` |
-| Go | `GOTOOLCHAIN=local GOFLAGS=-mod=readonly GOPROXY=https://proxy.golang.org GOVCS='*:off' GOWORK=off govulncheck -json ./...` | `vuln.go.dev`, `proxy.golang.org` — module paths | **Ask first:** it runs the Go toolchain on the project and downloads modules. Always exits 0 — read the JSON. A finding whose trace names a function is called by the project; one without is not |
+| Python | `pip-audit -r '<file>' --no-deps --disable-pip -f json` | `pypi.org` — package names and versions | Exact pins only. `-r`/`-c` lines and `;` environment markers are dropped silently, and URL requirements are listed with a `skip_reason`: audit each included file itself, and treat fewer `dependencies` with a `version` than pinned lines in the file, or any `skip_reason`, as not checked. Never run plain `pip-audit`: it resolves dependencies and can execute `setup.py` |
+| Go | `GOTOOLCHAIN=local GOFLAGS=-mod=readonly GOPROXY=https://proxy.golang.org GOVCS='*:off' GOWORK=off govulncheck -json ./...` | `vuln.go.dev`, `proxy.golang.org` — module paths | **Ask first:** it runs the Go toolchain on the project and downloads modules. Run it in the module directory — in a `go.work` workspace, in each module directory. A non-zero exit, or an error with no `finding` objects, means not run (a missing `go.sum` entry or no `go.mod` does this). Otherwise it exits 0 even with findings — read the JSON. A finding whose trace names a function is called by the project; one without is not |
 
 `pip-audit` and `cargo-audit` print no score and no severity label. Before rating
 an advisory, look up its **GHSA alias** with the per-ID OSV command below — that
@@ -24,7 +27,7 @@ jq -n --arg n '<name>' --arg v '<version>' --arg e '<ecosystem>' \
   | curl -sS --fail -m 30 -X POST https://api.osv.dev/v1/querybatch -H 'Content-Type: application/json' -d @- \
   | jq -c '[.results[].vulns[]?.id]'
 curl -sS --fail -m 30 'https://api.osv.dev/v1/vulns/<ID>' \
-  | jq -r --arg n '<name>' '"\(.id)  \((.aliases // []) | join(","))  label=\(.database_specific.severity // "none")  fixed=\([.affected[]? | select(((.package.name // "") | ascii_downcase | gsub("[-_.]+"; "-")) == ($n | ascii_downcase | gsub("[-_.]+"; "-"))) | .ranges[]? | select(.type != "GIT") | .events[]?.fixed // empty] | unique | join(" / "))  \(.summary // "")"'
+  | jq -r --arg n '<name>' '"\(.id)  \((.aliases // []) | join(","))  label=\(.database_specific.severity // "none")  fixed=\([.affected[]? | select(((.package.name // "") | ascii_downcase | gsub("[-_.]+"; "-")) == ($n | ascii_downcase | gsub("[-_.]+"; "-"))) | .ranges[]? | select(.type != "GIT") | .events[]?.fixed // empty] | unique | join(" / "))  \(.summary // "")" | gsub("[[:cntrl:]]"; " ")'
 ```
 
 Ecosystem and package names are exact (`npm`, `PyPI`, `Go`, `crates.io`,

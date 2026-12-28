@@ -3,9 +3,9 @@
 `check_commands.py` runs every shell command documented in the skill's
 known-vulnerability reference files, as written, against fixtures it builds
 itself. It asserts exit codes and output shape, and that hostile project files
-(`.npmrc`, `osv-scanner.toml`, `.cargo/audit.toml`, a `pom.xml` repository,
-paths containing `$(...)` or a newline) cannot redirect, silence or hijack a
-scan. Commands are located by their text in the reference, so document and test
+(`.npmrc`, `osv-scanner.toml`, `.cargo/audit.toml`, `go.work`, a `pom.xml`
+repository, paths containing `$(...)` or a newline, a lockfile `version`
+containing one) cannot redirect, silence or hijack a scan. Commands are located by their text in the reference, so document and test
 cannot drift. Each attack check has a `control:` showing the attack works.
 
 ```bash

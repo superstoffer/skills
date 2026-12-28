@@ -1320,6 +1320,23 @@ def checks_osv_api():
     check("OSV API: the per-ID filter turns a newline, U+2028 and U+2029 in a record's summary into spaces (one line out)",
           rc == 0 and out.count("\n") == 1 and out.rstrip("\n").endswith("one %s two %s three four" % (MARKER, MARKER)), "rc=%s out=%r %s" % (rc, out[:200], err[:200]))
 
+    # -- the filter alone again: a module, its next major version (a different module) and one of its sub-packages
+    def affected(name, fixed=None):
+        events = [{"introduced": "0"}] + ([{"fixed": fixed}] if fixed else [])
+        return {"package": {"name": name, "ecosystem": "Go"}, "ranges": [{"type": "SEMVER", "events": events}]}
+
+    def fixed_for(entries):
+        path = write(os.path.join(newdir("osv"), "record.json"), json.dumps({"id": "X-0000-0002", "summary": "synthetic", "affected": entries}))
+        rc, out, err = sh(fill(filt, name="github.com/foo/bar") + " < '%s'" % path)
+        m = re.search(r"  fixed=(.*?)  synthetic$", out.rstrip("\n"))
+        return m.group(1) if rc == 0 and m else "rc=%s out=%r %s" % (rc, out[:200], err[:200])
+
+    module, v2, sub = affected("github.com/foo/bar"), affected("github.com/foo/bar/v2", "2.3.4"), affected("github.com/foo/bar/internal/x", "1.9.9")
+    got = fixed_for([module, v2, sub])
+    check("OSV API: the per-ID filter counts a sub-package's fixed version but not the /v2 module's (fixed=1.9.9)", got == "1.9.9", "fixed=%s" % got)
+    got = fixed_for([module, v2])
+    check("OSV API: the per-ID filter prints fixed=none when only the /v2 module has a fixed version", got == "none", "fixed=%s" % got)
+
 
 # -- KEV / EPSS
 

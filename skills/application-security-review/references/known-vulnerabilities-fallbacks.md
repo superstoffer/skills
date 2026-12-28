@@ -27,7 +27,7 @@ jq -n --arg n '<name>' --arg v '<version>' --arg e '<ecosystem>' \
   | curl -sS --fail -m 30 -X POST https://api.osv.dev/v1/querybatch -H 'Content-Type: application/json' -d @- \
   | jq -c '[.results[].vulns[]?.id]'
 curl -sS --fail -m 30 'https://api.osv.dev/v1/vulns/<ID>' \
-  | jq -r --arg n '<name>' '($n | ascii_downcase | gsub("[-_.]+"; "-")) as $q | "\(.id)  \((.aliases // []) | join(","))  label=\(.database_specific.severity // "none")  fixed=\([.affected[]? | select(((.package.name // "") | ascii_downcase | gsub("[-_.]+"; "-")) | . == $q or startswith($q + "/")) | .ranges[]? | select(.type != "GIT") | .events[]?.fixed // empty] | unique | join(" / ") | if . == "" then "none" else . end)  \(.summary // "")" | gsub("[[:cntrl:]\u2028\u2029]"; " ")'
+  | jq -r --arg n '<name>' '($n | ascii_downcase | gsub("[-_.]+"; "-")) as $q | "\(.id)  \((.aliases // []) | join(","))  label=\(.database_specific.severity // "none")  fixed=\([.affected[]? | select(((.package.name // "") | ascii_downcase | gsub("[-_.]+"; "-")) | . == $q or (startswith($q + "/") and (ltrimstr($q + "/") | test("^v[0-9]+(/|$)") | not))) | .ranges[]? | select(.type != "GIT") | .events[]?.fixed // empty] | unique | join(" / ") | if . == "" then "none" else . end)  \(.summary // "")" | gsub("[[:cntrl:]\u2028\u2029]"; " ")'
 ```
 
 Ecosystem and package names are exact (`npm`, `PyPI`, `Go`, `crates.io`,

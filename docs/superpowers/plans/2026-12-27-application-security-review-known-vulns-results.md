@@ -1,3 +1,5 @@
+> **Superseded** by [`2026-12-28-application-security-review-known-vulns-followup-results.md`](2026-12-28-application-security-review-known-vulns-followup-results.md), which corrects several claims made below.
+
 # application-security-review — known-vulnerability check, test results
 
 Run 2026-12-27. The skill gained a check for known vulnerabilities (CVE / GHSA)

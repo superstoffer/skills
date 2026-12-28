@@ -12,9 +12,10 @@ install.**
    auth, data stores, configuration, dependencies.
 2. **Checks locked dependencies for known vulnerabilities** (CVE / GHSA) by
    querying live data — `osv-scanner`, an ecosystem audit tool, or the OSV API —
-   then rates hits using CVSS, EPSS, CISA KEV, and reachability. Advisory facts
-   are never recalled from memory; if nothing can be queried, the report says the
-   check did not run.
+   then rates each vulnerable package once from CVSS, EPSS and CISA KEV.
+   Reachability is reported; it never changes severity. Advisory facts are never
+   recalled from memory; if nothing can be queried, the report says the check did
+   not run.
 3. **Selects frameworks** by inspecting the project, applying only what fits:
    **ASVS 5.0** (the backbone of verifiable requirements) and the **OWASP Top
    10:2025** (risk labels) always; the **API Security Top 10:2023** when an API
@@ -55,12 +56,17 @@ runs a scanner or calls the OSV API. It sends package names and versions (never
 source code) to `api.osv.dev` — or to `registry.npmjs.org`, `pypi.org` or
 `vuln.go.dev` when it falls back to an ecosystem tool — sends CVE IDs to
 `api.first.org` for EPSS, and downloads the KEV list from `cisa.gov`. The
-commands are written so that project files (`.npmrc`, `pom.xml`,
-`osv-scanner.toml`, `.cargo/config.toml`) cannot redirect or silence the scan.
-The skill does not pre-approve them; whether Claude Code asks first depends on
-your permission mode. If you approve, approve the specific command — an
-"always allow" for `curl` permits any upload. Decline, and the review continues
-with the check reported as not run.
+report's coverage header records what was sent to which host.
+
+Nothing is installed, built or executed. Scanner and network commands run only
+as written in `references/known-vulnerabilities.md` and, when `osv-scanner` is
+absent, `references/known-vulnerabilities-fallbacks.md`; any other shell use is
+read-only inspection (`ls`, `cat`, `grep`). The commands are written so that
+project files (`.npmrc`, `pom.xml`, `osv-scanner.toml`, `.cargo/config.toml`)
+cannot redirect or silence the scan. The skill does not pre-approve them;
+whether Claude Code asks first depends on your permission mode. If you approve,
+approve the specific command — an "always allow" for `curl` permits any upload.
+Decline, and the review continues with the check reported as not run.
 
 ## Verified frameworks
 
@@ -91,7 +97,7 @@ application-security-review/
     ├── framework-selection.md   # detection cues → which frameworks
     ├── web-top10-2025.md         # A01–A10:2025
     ├── api-top10-2023.md         # API1–API10:2023 (conditional)
-    ├── known-vulnerabilities.md  # CVE/GHSA check for pinned dependencies
+    ├── known-vulnerabilities.md  # CVE/GHSA check for locked dependencies
     ├── known-vulnerabilities-fallbacks.md  # its commands when osv-scanner is absent
     ├── asvs-5.md                 # V1–V17 backbone checklist
     ├── cheat-sheet-index.md      # topic → cheat-sheet routing

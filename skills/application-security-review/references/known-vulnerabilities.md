@@ -102,7 +102,7 @@ osv-scanner skips gitignored paths (including a parent repository's rules) and
 non-standard file names without saying so. Scan each missing lockfile on its own
 — `-L '<path>'` in place of `-r '<review target>'` on the scanner line
 (`-L 'requirements.txt:<path>'` for a requirements file with another name; the
-`find` line keeps the review target) — or name it as not scanned in the coverage
+`find` line keeps the review target) — or name it as not checked in the coverage
 header. The block's last line counts file names containing a newline or control
 character: above 0, `Scanned` lines can be forged, so trust `-L` runs only. With
 `--no-resolve`, a `requirements.txt` or `pom.xml` is checked for the packages it

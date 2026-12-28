@@ -92,6 +92,7 @@ application-security-review/
     ├── web-top10-2025.md         # A01–A10:2025
     ├── api-top10-2023.md         # API1–API10:2023 (conditional)
     ├── known-vulnerabilities.md  # CVE/GHSA check for pinned dependencies
+    ├── known-vulnerabilities-fallbacks.md  # its commands when osv-scanner is absent
     ├── asvs-5.md                 # V1–V17 backbone checklist
     ├── cheat-sheet-index.md      # topic → cheat-sheet routing
     ├── report-format.md          # coverage header + finding block

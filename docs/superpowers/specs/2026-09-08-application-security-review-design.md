@@ -170,6 +170,7 @@ skills/application-security-review/
     ├── asvs-5.md
     ├── api-top10-2023.md
     ├── known-vulnerabilities.md   (added 2026-12-27)
+    ├── known-vulnerabilities-fallbacks.md   (added 2026-12-28)
     ├── wstg.md
     └── future/
         ├── mobile-masvs.md

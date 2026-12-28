@@ -1,0 +1,36 @@
+# Known vulnerabilities: fallback commands
+
+For when `osv-scanner` is not installed: use the ecosystem's own tool, exactly
+as written, with `<dir>` a new directory from `mktemp -d` (`rm -rf` it when the
+review ends). Exit 1 means "findings" *or* "error" — read the output.
+
+| Ecosystem | Command | Contacts / sends | Notes |
+|---|---|---|---|
+| npm | `cp '<project>/package.json' '<project>/package-lock.json' '<dir>/' && cd '<dir>' && npm audit --json --registry=https://registry.npmjs.org/` | `registry.npmjs.org` — package names and versions | Run on the copy, never in the project: a project `.npmrc` can forge a clean result, leak environment variables, or proxy the query. Needs `package-lock.json`: a failed `cp` or `ENOLOCK` means not run — do not follow its suggestion to create one. Gives GHSA URLs, CVSS scores, `isDirect`, and `fixAvailable` |
+| Rust | `cd '<dir>' && cargo-audit audit --json --no-yanked --file '<absolute path>/Cargo.lock'` | `github.com` — nothing project-specific (database download) | Run outside the project: a project `.cargo/audit.toml` can ignore advisories or redirect the database. Call the `cargo-audit` binary: `cargo audit` can be redirected by an `[alias]` in a project `.cargo/config.toml` to build and run the project. Without `--no-yanked`, crate names go to `index.crates.io`. Gives RUSTSEC IDs, aliases, patched versions, and a CVSS vector (no score) |
+| Python | `pip-audit -r '<file>' --no-deps --disable-pip -f json` | `pypi.org` — package names and versions | Exact pins only. `-r`/`-c` lines, `;` environment markers and URL requirements are dropped silently: audit each included file itself, and treat fewer `dependencies` in the output than pinned lines in the file as not checked. Never run plain `pip-audit`: it resolves dependencies and can execute `setup.py` |
+| Go | `GOTOOLCHAIN=local GOFLAGS=-mod=readonly GOPROXY=https://proxy.golang.org GOVCS='*:off' GOWORK=off govulncheck -json ./...` | `vuln.go.dev`, `proxy.golang.org` — module paths | **Ask first:** it runs the Go toolchain on the project and downloads modules. Always exits 0 — read the JSON. A finding whose trace names a function is called by the project; one without is not |
+
+`pip-audit` and `cargo-audit` print no score and no severity label. Before rating
+an advisory, look up its **GHSA alias** with the per-ID OSV command below — that
+record carries the `label`. No GHSA alias: `unrated`.
+
+**If no tool is installed,** query the OSV API for the dependencies **declared in
+the manifest**, at the versions the lockfile resolves them to:
+
+```bash
+jq -n --arg n '<name>' --arg v '<version>' --arg e '<ecosystem>' \
+  '{queries: [{package: {name: $n, ecosystem: $e}, version: $v}]}' \
+  | curl -sS --fail -m 30 -X POST https://api.osv.dev/v1/querybatch -H 'Content-Type: application/json' -d @- \
+  | jq -c '[.results[].vulns[]?.id]'
+curl -sS --fail -m 30 'https://api.osv.dev/v1/vulns/<ID>' \
+  | jq -r --arg n '<name>' '"\(.id)  \((.aliases // []) | join(","))  label=\(.database_specific.severity // "none")  fixed=\([.affected[]? | select(((.package.name // "") | ascii_downcase | gsub("[-_.]+"; "-")) == ($n | ascii_downcase | gsub("[-_.]+"; "-"))) | .ranges[]? | select(.type != "GIT") | .events[]?.fixed // empty] | unique | join(" / "))  \(.summary // "")"'
+```
+
+Ecosystem and package names are exact (`npm`, `PyPI`, `Go`, `crates.io`,
+`Maven` as `group:artifact`, `RubyGems`, `NuGet`, `Packagist`); a misspelt name
+returns nothing, the same as clean. The API gives a CVSS vector, not a score —
+use the `label`. Record `direct dependencies only`.
+
+`npm audit` gives GHSA IDs only: before checking exploitation, get each CVE
+alias with the per-ID command above.

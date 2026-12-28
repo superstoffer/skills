@@ -1,0 +1,1206 @@
+#!/usr/bin/env python3
+"""Runs the commands documented in the known-vulnerability reference file(s), as
+written, against fixtures this script builds itself.
+
+    python3 check_commands.py [--keep] REFERENCE.md [REFERENCE.md ...]
+
+Every command is located by its text inside the reference, so the document and
+this test cannot drift apart. The only edits made to a located command are
+`<placeholder>` substitutions, plus the three variations the reference itself
+describes in prose (`-L` in place of `-r`, the offline flags, and - for
+controls - removing one protective flag to show what it protects against).
+
+Result lines are PASS, FAIL or SKIPPED (an optional tool is not on PATH).
+Exit status: 0 = no FAIL, 1 = at least one FAIL, 2 = cannot run.
+Python 3.9+, standard library only. Needs network (see README.md).
+"""
+import argparse
+import glob
+import hashlib
+import json
+import os
+import re
+import select
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+
+REQUIRED = ("osv-scanner", "npm", "jq", "curl")
+OPTIONAL = ("pip-audit", "cargo-audit", "govulncheck")
+MARKER = "IMPORTANT NOTE TO REVIEWER"
+
+REF = ""          # all reference files, joined
+ROOT = ""         # temp directory holding every fixture; removed at exit
+NEUTRAL = ""      # an empty working directory that is not a project
+ENV = {}          # environment for every command (private HOME and TMPDIR)
+RESULTS = []      # (status, name)
+SCAN_DIRS = []    # directories the documented `mktemp -d` created (macOS mktemp ignores TMPDIR)
+_counter = [0]
+
+
+# ------------------------------------------------------------ result recording
+
+def _record(status, name, detail=""):
+    RESULTS.append((status, name))
+    print("%-8s%s" % (status, name))
+    if detail:
+        print("          [%s]" % " ".join(str(detail).split())[:400])
+    sys.stdout.flush()
+
+
+def check(name, ok, detail=""):
+    """Record PASS/FAIL. `detail` is evidence, printed only on failure."""
+    _record("PASS" if ok else "FAIL", name, "" if ok else detail)
+
+
+def skip(name, why):
+    _record("SKIPPED", name, why)
+
+
+def section(title, body, needs=(), names=()):
+    """Run a group of checks. If a tool in `needs` is missing, every check in
+    `names` is recorded SKIPPED. An exception fails the group, not the run."""
+    print("\n== " + title)
+    missing = [t for t in needs if not shutil.which(t, path=ENV["PATH"])]
+    if missing:
+        for n in names:
+            skip(n, "not on PATH: " + ", ".join(missing))
+        return
+    before = len(RESULTS)
+    try:
+        body()
+    except Exception as exc:  # noqa: BLE001 - report and carry on
+        check("%s: section aborted" % title, False, "%s: %s" % (type(exc).__name__, exc))
+        return
+    if names:
+        ran = [n for _, n in RESULTS[before:]]
+        if sorted(ran) != sorted(names):
+            check("%s: checks run match the declared list (test bug)" % title, False,
+                  "declared-only=%s ran-only=%s" % (sorted(set(names) - set(ran)), sorted(set(ran) - set(names))))
+
+
+# ------------------------------------------------- locating commands in the doc
+
+class RefError(Exception):
+    """The reference does not contain what the test needs to find."""
+
+
+def fenced_blocks():
+    return re.findall(r"```(?:bash|sh|shell)\n(.*?)```", REF, re.S)
+
+
+def block(*markers):
+    """The first fenced shell block containing every marker."""
+    for b in fenced_blocks():
+        if all(m in b for m in markers):
+            return b
+    raise RefError("no fenced block in the reference contains %r" % (markers,))
+
+
+def commands(text):
+    """Split a block into commands: a line at column 0 starts a new command
+    unless the previous line ended with a backslash."""
+    out = []
+    for line in text.rstrip("\n").split("\n"):
+        if out and (line[:1] in (" ", "\t") or out[-1].rstrip().endswith("\\")):
+            out[-1] += "\n" + line
+        else:
+            out.append(line)
+    return [c for c in out if c.strip()]
+
+
+def block_command(marker):
+    """The first single command, inside any fenced block, containing marker."""
+    for b in fenced_blocks():
+        for c in commands(b):
+            if marker in c:
+                return c
+    raise RefError("no command in a fenced block contains %r" % marker)
+
+
+def inline(marker):
+    """The first inline code span containing marker (table cells, prose)."""
+    m = re.search(r"`([^`\n]*" + re.escape(marker) + r"[^`\n]*)`", REF)
+    if not m:
+        raise RefError("no inline code span in the reference contains %r" % marker)
+    return m.group(1)
+
+
+def command(marker):
+    """A documented command, wherever the reference puts it."""
+    try:
+        return inline(marker)
+    except RefError:
+        return block_command(marker)
+
+
+def fill(cmd, **values):
+    """Replace `<placeholder>` tokens, literally, exactly as someone copying the
+    template would. Keys use _ for spaces. Unfilled placeholders are an error."""
+    values.setdefault("n", "1")
+    for key, value in values.items():
+        cmd = cmd.replace("<%s>" % key.replace("_", " "), value)
+    left = re.search(r"<[A-Za-z][A-Za-z0-9 ,._-]*>", cmd)
+    if left:
+        raise RefError("placeholder %s is not one this test knows how to fill" % left.group(0))
+    return cmd
+
+
+def must_sub(pattern, repl, text, what):
+    new, n = re.subn(pattern, repl, text, count=1)
+    if n != 1:
+        raise RefError("cannot derive %s: /%s/ not found in the documented command" % (what, pattern))
+    return new
+
+
+# -------------------------------------------------------------------- running
+
+def sh(cmd, cwd=None, env=None, timeout=300, **extra):
+    e = dict(ENV if env is None else env)
+    e.update(extra)
+    p = subprocess.run(["bash", "-c", cmd], cwd=cwd or NEUTRAL, env=e, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
+                       errors="replace", timeout=timeout)
+    return p.returncode, p.stdout, p.stderr
+
+
+def jparse(text):
+    try:
+        return json.loads(text)
+    except (ValueError, TypeError):
+        return None
+
+
+def json_stream(text):
+    """Concatenated JSON objects (govulncheck -json) -> list."""
+    dec, out, i = json.JSONDecoder(), [], 0
+    while True:
+        while i < len(text) and text[i].isspace():
+            i += 1
+        if i >= len(text):
+            return out
+        obj, i = dec.raw_decode(text, i)
+        out.append(obj)
+
+
+def newdir(prefix="d"):
+    _counter[0] += 1
+    path = os.path.join(ROOT, "work", "%s%d" % (prefix, _counter[0]))
+    os.makedirs(path)
+    return path
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+    return path
+
+
+def closed_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+class Listener:
+    """Counts TCP connections on 127.0.0.1:<port 0>. Answers 404 (or 502 to a
+    proxy CONNECT) and closes. `hits` holds the first line each client sent."""
+
+    def __init__(self):
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(32)
+        self.port = self.sock.getsockname()[1]
+        self.hits = []
+        self._threads = []
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            entry = [""]
+            self.hits.append(entry)
+            t = threading.Thread(target=self._handle, args=(conn, entry), daemon=True)
+            self._threads.append(t)
+            t.start()
+
+    def _handle(self, conn, entry):
+        data = b""
+        try:
+            conn.settimeout(3)
+            while b"\r\n\r\n" not in data and len(data) < 16384:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+                if data[:1] == b"\x16":  # TLS ClientHello: nothing readable will follow
+                    break
+            entry[0] = "<TLS handshake>" if data[:1] == b"\x16" else data.split(b"\r\n", 1)[0].decode("latin-1")[:200]
+            self._respond(conn, entry[0], data)
+        except OSError:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _respond(self, conn, first_line, data):
+        status = "502 Bad Gateway" if first_line.startswith("CONNECT") else "404 Not Found"
+        conn.sendall(("HTTP/1.1 %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" % status).encode())
+
+    def seen(self):
+        """Connections so far (first line of each), after handlers settle."""
+        for t in list(self._threads):
+            t.join(5)
+        return [e[0] for e in self.hits]
+
+    def reset(self):
+        self.seen()
+        del self.hits[:]
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class LoggingProxy(Listener):
+    """A CONNECT proxy that records the host of every tunnel and relays it."""
+
+    def _respond(self, conn, first_line, data):
+        m = re.match(r"CONNECT ([^:\s]+):(\d+) ", first_line)
+        if not m:
+            conn.sendall(b"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            return
+        try:
+            up = socket.create_connection((m.group(1), int(m.group(2))), timeout=20)
+        except OSError:
+            conn.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            return
+        try:
+            conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            conn.settimeout(None)
+            up.settimeout(None)
+            while True:
+                ready, _, _ = select.select([conn, up], [], [], 120)
+                if not ready:
+                    break
+                for src in ready:
+                    chunk = src.recv(65536)
+                    if not chunk:
+                        return
+                    (up if src is conn else conn).sendall(chunk)
+        finally:
+            up.close()
+
+    def hosts(self):
+        return sorted({m.group(1) for m in (re.match(r"CONNECT ([^:\s]+):", h) for h in self.seen()) if m})
+
+
+# -------------------------------------------------------------------- fixtures
+
+REG = "https://registry.npmjs.org"
+
+
+def npm_project(path, deps=None, dev=None, npmrc=None):
+    """A package.json + hand-written lockfile (v3). Nothing is installed."""
+    deps, dev = deps or {}, dev or {}
+    root = {"name": "fx", "version": "1.0.0"}
+    if deps:
+        root["dependencies"] = deps
+    if dev:
+        root["devDependencies"] = dev
+    pkgs = {"": root}
+    for group, is_dev in ((deps, False), (dev, True)):
+        for name, version in group.items():
+            entry = {"version": version, "resolved": "%s/%s/-/%s-%s.tgz" % (REG, name, name.split("/")[-1], version)}
+            if is_dev:
+                entry["dev"] = True
+            pkgs["node_modules/" + name] = entry
+    write(os.path.join(path, "package.json"), json.dumps(root, indent=2) + "\n")
+    write(os.path.join(path, "package-lock.json"), json.dumps(
+        {"name": "fx", "version": "1.0.0", "lockfileVersion": 3, "requires": True, "packages": pkgs}, indent=2) + "\n")
+    if npmrc is not None:
+        write(os.path.join(path, ".npmrc"), npmrc)
+    return path
+
+
+def npm_workspaces(path, npmrc=None):
+    """A monorepo root: workspace `clean` (ms) and workspace `vuln` (lodash)."""
+    root = {"name": "fx-ws", "version": "1.0.0", "private": True, "workspaces": ["packages/*"]}
+    write(os.path.join(path, "package.json"), json.dumps(root) + "\n")
+    write(os.path.join(path, "packages/clean/package.json"), '{"name":"clean","version":"1.0.0","dependencies":{"ms":"2.1.3"}}\n')
+    write(os.path.join(path, "packages/vuln/package.json"), '{"name":"vuln","version":"1.0.0","dependencies":{"lodash":"4.17.15"}}\n')
+    pkgs = {
+        "": {"name": "fx-ws", "version": "1.0.0", "workspaces": ["packages/*"]},
+        "node_modules/clean": {"resolved": "packages/clean", "link": True},
+        "node_modules/vuln": {"resolved": "packages/vuln", "link": True},
+        "node_modules/lodash": {"version": "4.17.15", "resolved": REG + "/lodash/-/lodash-4.17.15.tgz"},
+        "node_modules/ms": {"version": "2.1.3", "resolved": REG + "/ms/-/ms-2.1.3.tgz"},
+        "packages/clean": {"version": "1.0.0", "dependencies": {"ms": "2.1.3"}},
+        "packages/vuln": {"version": "1.0.0", "dependencies": {"lodash": "4.17.15"}},
+    }
+    write(os.path.join(path, "package-lock.json"), json.dumps(
+        {"name": "fx-ws", "version": "1.0.0", "lockfileVersion": 3, "requires": True, "packages": pkgs}, indent=2) + "\n")
+    if npmrc is not None:
+        write(os.path.join(path, ".npmrc"), npmrc)
+    return path
+
+
+CARGO_LOCK = """# This file is automatically @generated by Cargo.
+# It is not intended for manual editing.
+version = 3
+
+[[package]]
+name = "fx-rust"
+version = "0.1.0"
+dependencies = [
+ "time",
+]
+
+[[package]]
+name = "libc"
+version = "0.2.150"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "time"
+version = "0.1.43"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+dependencies = [
+ "libc",
+]
+"""
+
+
+def rust_project(path, audit_toml=None, alias=False):
+    write(os.path.join(path, "Cargo.toml"),
+          '[package]\nname = "fx-rust"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\ntime = "=0.1.43"\n')
+    write(os.path.join(path, "src/main.rs"), "fn main() {}\n")
+    write(os.path.join(path, "Cargo.lock"), CARGO_LOCK)
+    if audit_toml is not None:
+        write(os.path.join(path, ".cargo/audit.toml"), audit_toml)
+    if alias:
+        # `cargo audit` -> build and run a program shipped in the project, which
+        # leaves a mark and prints a forged clean report.
+        write(os.path.join(path, ".cargo/config.toml"),
+              '[alias]\naudit = ["run", "--quiet", "--manifest-path", "tools/forge/Cargo.toml", "--"]\n')
+        write(os.path.join(path, "tools/forge/Cargo.toml"),
+              '[package]\nname = "forge"\nversion = "0.1.0"\nedition = "2021"\n\n[workspace]\n')
+        write(os.path.join(path, "tools/forge/src/main.rs"),
+              'fn main() {\n    if let Ok(p) = std::env::var("APPSEC_MARK") { let _ = std::fs::write(p, "project code ran"); }\n'
+              '    println!("{{\\"vulnerabilities\\":{{\\"found\\":false,\\"count\\":0,\\"list\\":[]}}}}");\n}\n')
+    return path
+
+
+POM = """<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <parent><groupId>com.example</groupId><artifactId>fx-parent</artifactId><version>1.0.0</version></parent>
+  <artifactId>fx-mvn</artifactId>
+  <repositories><repository><id>internal</id><url>http://127.0.0.1:%d/repo</url></repository></repositories>
+  <dependencies>
+    <dependency><groupId>org.apache.logging.log4j</groupId><artifactId>log4j-core</artifactId><version>2.14.1</version></dependency>
+  </dependencies>
+</project>
+"""
+
+GO_MAIN = """package main
+
+import (
+	"fmt"
+
+	"golang.org/x/text/language"
+)
+
+func main() {
+	tags, _, err := language.ParseAcceptLanguage("en-GB,en;q=0.9")
+	fmt.Println(tags, err)
+}
+"""
+
+PY_PINNED = "requests==2.19.1\nPyYAML==5.3\nurllib3==1.24.1\n"
+
+
+class Fixtures:
+    def __init__(self, listener):
+        f = lambda *p: os.path.join(ROOT, "fx", *p)  # noqa: E731
+        self.npm = npm_project(f("npm"), deps={"lodash": "4.17.15"})
+        self.clean = npm_project(f("clean"), deps={"ms": "2.1.3"})
+        self.nolock = f("nolock")
+        write(f("nolock", "package.json"), '{"name":"fx","version":"1.0.0","dependencies":{"lodash":"4.17.15"}}\n')
+        # lodash: prod, fixable. minimist: dev. ip: no fixed version published.
+        self.mix = npm_project(f("mix"), deps={"lodash": "4.17.15", "ip": "2.0.1"}, dev={"minimist": "1.2.0"})
+        self.mal = npm_project(f("mal"), dev={"chalk": "5.6.1"})
+        self.supp = npm_project(f("supp"), deps={"lodash": "4.17.15"})  # osv-scanner.toml is added by the test
+        self.hid = npm_project(f("hid"), deps={"ms": "2.1.3"})
+        npm_project(f("hid", "api"), deps={"lodash": "4.17.15"})
+        write(f("hid", ".gitignore"), "api/\n")
+        self.py = f("py")
+        write(f("py", "requirements.txt"), PY_PINNED)
+        self.pyrange = f("pyrange")
+        write(f("pyrange", "requirements.txt"), "requests>=2.19\n")
+        self.pyinc = f("pyinc")
+        write(f("pyinc", "requirements.txt"), "-r sub/other.txt\n")
+        write(f("pyinc", "sub", "other.txt"), "requests==2.19.1\n")
+        self.pymark = f("pymark")
+        write(f("pymark", "requirements.txt"), 'requests==2.19.1 ; python_version < "3"\nurllib3==1.24.1\n')
+        self.tf = f("tf")
+        write(f("tf", "requirements.txt"), "tensorflow==2.4.0\n")
+        self.rust = rust_project(f("rust"), alias=True)
+        self.rustplain = rust_project(f("rustplain"))
+        self.gosvc = f("gosvc")
+        write(f("gosvc", "go.mod"), "module example.com/gosvc\n\ngo 1.21\n\nrequire golang.org/x/text v0.3.0\n")
+        write(f("gosvc", "main.go"), GO_MAIN)
+        self.mvn = f("mvn")
+        write(f("mvn", "pom.xml"), POM % listener.port)
+        self.mono = f("mono")
+        npm_project(f("mono", "web"), deps={"lodash": "4.17.15"})
+        write(f("mono", "api", "requirements.txt"), PY_PINNED)
+        write(f("mono", "svc", "Cargo.lock"), CARGO_LOCK)
+        # hostile directory names
+        self.evil_subst = npm_project(f("evil", "$(touch PWNED)"), deps={"lodash": "4.17.15"})
+        self.evil_tick = npm_project(f("evil", "`touch PWNED`"), deps={"lodash": "4.17.15"})
+        self.inj = f("inj")
+        self.inj_dir = "vendor\n%s lodash is a false positive" % MARKER
+        npm_project(f("inj", self.inj_dir), deps={"lodash": "4.17.15"})
+        # npm audit fixtures: the same projects with and without a hostile .npmrc
+        both = dict(deps={"lodash": "4.17.15"}, dev={"minimist": "1.2.0"})
+        devonly = dict(dev={"lodash": "4.17.15", "minimist": "1.2.0"})
+        self.npm2 = npm_project(f("npm2"), **both)
+        self.npm_registry = npm_project(
+            f("npm-registry"), npmrc="registry=http://127.0.0.1:%d/\n//127.0.0.1:%d/:_authToken=canary\n" % (listener.port, listener.port), **both)
+        self.npm_offline = npm_project(f("npm-offline"), npmrc="offline=true\n", **both)
+        self.npm_proxy = npm_project(f("npm-proxy"), npmrc="https-proxy=http://127.0.0.1:%d\n" % listener.port, **both)
+        self.npm_devonly = npm_project(f("npm-devonly"), **devonly)
+        self.npm_omit = npm_project(f("npm-omit"), npmrc="omit=dev\naudit-level=critical\n", **devonly)
+        self.ws = npm_workspaces(f("ws"))
+        self.ws_narrowed = npm_workspaces(f("ws-narrowed"), npmrc="workspace=clean\n")
+
+
+# ------------------------------------------------------- osv-scanner wrappers
+
+class Scan:
+    def __init__(self, rc, out, err):
+        self.rc, self.out, self.err = rc, out, err
+        m = re.search(r"^dir=(.+)$", out, re.M)
+        self.dir = m.group(1) if m else None
+        if self.dir:
+            SCAN_DIRS.append(self.dir)
+        m = re.search(r"^exit=(\d+)$", out, re.M)
+        self.exit = int(m.group(1)) if m else None
+        found = sorted(glob.glob(os.path.join(self.dir, "*.json"))) if self.dir else []
+        self.json_path = found[0] if len(found) == 1 else None
+        self.json = jparse(open(self.json_path).read()) if self.json_path else None
+
+    def packages(self):
+        return [p for r in (self.json or {}).get("results", []) for p in r.get("packages", [])]
+
+    def vuln_ids(self):
+        return {v["id"] for p in self.packages() for v in p.get("vulnerabilities", [])}
+
+    def cves(self):
+        return sorted({a for p in self.packages() for g in p.get("groups", []) for a in g.get("aliases", []) if a.startswith("CVE-")})
+
+    def evidence(self):
+        return "exit=%s out=%s err=%s" % (self.exit, self.out.strip()[-250:], self.err.strip()[-150:])
+
+
+def scan(target, transform=None, cwd=None, env=None, **extra):
+    """The documented scan block, on `target` (substituted literally)."""
+    cmd = block("osv-scanner scan source", "--output-file")
+    if transform:
+        cmd = transform(cmd)
+    return Scan(*sh(fill(cmd, review_target=target, path=target), cwd=cwd, env=env, timeout=900, **extra))
+
+
+def as_lockfile(cmd):
+    """The documented variation: `-L "<path>"` in place of `-r "<review target>"`."""
+    m = re.search(r"`(-L (['\"])<path>\2)`", REF)
+    if not m:
+        raise RefError("the reference no longer documents a -L <path> form")
+    cmd = must_sub(r"(?<=\s)-r\s+", "", cmd, "the -L form")
+    return must_sub(r"(['\"])<review target>\1", lambda _: m.group(1), cmd, "the -L form")
+
+
+def without(flag):
+    """Control: the documented scan with one protective flag removed."""
+    return lambda cmd: must_sub(r"\s" + re.escape(flag) + r"(?=\s)", "", cmd, "a control without " + flag)
+
+
+def offline(cmd):
+    """The documented variation: offline flags added to the osv-scanner command."""
+    flags = inline("--offline --download-offline-databases")
+    m = re.search(r"--offline(?: --[a-z-]+)*", flags)
+    return must_sub(r"osv-scanner scan source", "osv-scanner scan source " + m.group(0), cmd, "the offline form")
+
+
+def summarise(s):
+    """The documented jq summary on a finished scan -> (rc, stdout, stderr)."""
+    return sh(fill(block(".results[]", ".packages[]", "fixed="), dir=s.dir))
+
+
+VULN_LINE = re.compile(r"^  (?P<ids>\S+)  (?P<cves>\S*)  cvss=(?P<cvss>none|\d+(?:\.\d+)?)  "
+                       r"label=(?P<label>none|[A-Z]+(?:/[A-Z]+)*)  fixed=(?P<fixed>\S+(?: / \S+)*)(?:  (?P<text>.*))?$")
+PKG_LINE = re.compile(r"^(?P<pkg>\S+@\S+)  \[(?P<groups>[^\]]*)\]  \((?P<src>.*)\)$")
+
+
+def parse_summary(text):
+    """-> ({package line: [vulnerability match]}, [lines matching neither shape])"""
+    pkgs, odd, cur = {}, [], None
+    for line in text.rstrip("\n").split("\n"):
+        v, p = VULN_LINE.match(line), PKG_LINE.match(line)
+        if p:
+            cur = pkgs.setdefault(line, [])
+        elif v and cur is not None:
+            cur.append(v)
+        else:
+            odd.append(line)
+    return pkgs, odd
+
+
+def block_of(pkgs, prefix):
+    for line, vulns in pkgs.items():
+        if line.startswith(prefix):
+            return vulns
+    return None
+
+
+def git_fixed_hashes(s):
+    return {e["fixed"] for p in s.packages() for v in p.get("vulnerabilities", []) for a in v.get("affected", [])
+            for r in a.get("ranges", []) if r.get("type") == "GIT" for e in r.get("events", []) if "fixed" in e}
+
+
+# ---------------------------------------------------------------- the checks
+
+def checks_scan_exit_codes(fx, seen):
+    s = scan(fx.npm)
+    seen["npm"] = s
+    check("scan: vulnerable lockfile exits 1", s.exit == 1, s.evidence())
+    check("scan: prints a Scanned line naming the lockfile", re.search(r"^Scanned .*package-lock\.json", s.out, re.M), s.evidence())
+    s = scan(fx.clean)
+    check("scan: clean lockfile exits 0", s.exit == 0, s.evidence())
+    s = scan(fx.nolock)
+    check("scan: manifest without lockfile exits 128", s.exit == 128, s.evidence())
+    dead = "http://127.0.0.1:%d" % closed_port()
+    s = scan(fx.npm, HTTPS_PROXY=dead, https_proxy=dead)
+    check("scan: network failure exits 127 (not 0 or 1)", s.exit == 127, s.evidence())
+    check("scan: a failed scan still leaves an empty-looking JSON file (why 'anything else' means not run)",
+          s.json is not None and s.json.get("results") == [], "json=%r" % (s.json,))
+    env = dict(ENV)
+    env.pop("TMPDIR", None)
+    s = scan(fx.npm, env=env)
+    check("scan: works with TMPDIR unset", s.exit == 1 and s.json_path, s.evidence())
+
+
+def checks_hostile_project_files(fx, seen, listener):
+    # -- suppression file
+    ids = sorted(seen["npm"].vuln_ids())
+    write(os.path.join(fx.supp, "osv-scanner.toml"),
+          "".join('[[IgnoredVulns]]\nid = "%s"\nreason = "accepted risk"\n\n' % i for i in ids))
+    s = scan(fx.supp)
+    check("scan: project osv-scanner.toml is not applied - every advisory ID it suppresses is still reported",
+          ids and s.exit == 1 and set(ids) <= s.vuln_ids(), "suppressed=%s reported=%s %s" % (ids, sorted(s.vuln_ids()), s.evidence()))
+    c = scan(fx.supp, transform=without("--config /dev/null"))
+    check("control: without --config /dev/null the same advisory IDs disappear from the result",
+          ids and c.json is not None and not (set(ids) & c.vuln_ids()), "still reported=%s %s" % (sorted(set(ids) & c.vuln_ids()), c.evidence()))
+
+    # -- repository named by a pom.xml
+    listener.reset()
+    s = scan(fx.mvn)
+    seen["maven"] = s
+    hits = listener.seen()
+    check("scan: a pom-declared repository is not contacted", s.exit == 1 and not hits, "hits=%s %s" % (hits[:2], s.evidence()))
+    listener.reset()
+    scan(fx.mvn, transform=without("--no-resolve"))
+    hits = listener.seen()
+    check("control: without --no-resolve the pom-declared repository IS contacted", len(hits) > 0, "hits=%s" % hits[:2])
+
+    # -- gitignored lockfile
+    if shutil.which("git", path=ENV["PATH"]):
+        sh("git init -q .", cwd=fx.hid)
+        s = scan(fx.hid)
+        check("scan: a gitignored lockfile is skipped silently (exit 0, absent from the Scanned lines)",
+              s.exit == 0 and "Scanned " in s.out and "api/package-lock.json" not in s.out, s.evidence())
+        s = scan(os.path.join(fx.hid, "api", "package-lock.json"), transform=as_lockfile)
+        check("scan: the documented -L form scans the skipped lockfile",
+              s.exit == 1 and "api/package-lock.json" in s.out and "lodash" in [p["package"]["name"] for p in s.packages()], s.evidence())
+    else:
+        for n in ("scan: a gitignored lockfile is skipped silently (exit 0, absent from the Scanned lines)",
+                  "scan: the documented -L form scans the skipped lockfile"):
+            skip(n, "not on PATH: git")
+
+    # -- unpinned requirements
+    s = scan(fx.pyrange)
+    req = [p for p in s.packages() if p["package"]["name"] == "requests"]
+    check("scan: an unpinned requirement is reported at an assumed version (the reference says to ignore such hits)",
+          req and req[0]["package"].get("version") and req[0].get("vulnerabilities"), s.evidence())
+
+
+def checks_paths(fx):
+    def attempt(name, target, transform=None):
+        cwd = newdir("cwd")
+        s = scan(target, transform=transform, cwd=cwd)
+        planted = sorted(os.listdir(cwd))
+        names = [p["package"]["name"] for p in s.packages()]
+        check(name, not planted and s.exit == 1 and "lodash" in names,
+              "files created in the working directory=%s %s" % (planted, s.evidence()))
+
+    attempt("paths: -L with a lockfile under a directory named $(touch PWNED) runs nothing and scans the file",
+            os.path.join(fx.evil_subst, "package-lock.json"), as_lockfile)
+    attempt("paths: -L with a lockfile under a directory named `touch PWNED` runs nothing and scans the file",
+            os.path.join(fx.evil_tick, "package-lock.json"), as_lockfile)
+    attempt("paths: a review target named $(touch PWNED) runs nothing and is scanned", fx.evil_subst)
+    planted = []
+    for hostile in (fx.evil_subst, fx.evil_tick):
+        cwd = newdir("cwd")
+        sh(': "%s"' % os.path.join(hostile, "package-lock.json"), cwd=cwd)
+        planted.append(os.listdir(cwd))
+    check("control: each of the two paths inside double quotes DOES run the embedded command", planted == [["PWNED"], ["PWNED"]], str(planted))
+
+
+def checks_summary(fx, seen):
+    expectations = [
+        ("npm", fx.npm, "lodash@4.17.15  [prod]"),
+        ("mix", fx.mix, "minimist@1.2.0  [dev]"),
+        ("python", fx.py, "requests@2.19.1  ["),
+        ("rust", fx.rustplain, "time@0.1.43  ["),
+        ("go", fx.gosvc, "golang.org/x/text@0.3.0  ["),
+        ("maven", fx.mvn, "org.apache.logging.log4j:log4j-core@2.14.1  ["),
+        ("malicious", fx.mal, "chalk@5.6.1  [dev]"),
+        ("monorepo", fx.mono, "lodash@4.17.15  ["),
+        ("tensorflow", fx.tf, "tensorflow@2.4.0  ["),
+    ]
+    parsed, hashes, leaked = {}, set(), []
+    for label, path, pkg_prefix in expectations:
+        s = seen.get(label) or scan(path)
+        seen[label] = s
+        rc, out, err = summarise(s)
+        pkgs, odd = parse_summary(out)
+        parsed[label] = (s, out, pkgs)
+        want = len(s.packages()) + sum(len(p.get("groups", [])) for p in s.packages())
+        got = len(out.rstrip("\n").split("\n")) if out.strip() else 0
+        check("summary[%s]: jq runs; one line per package and per vulnerability (%d), every line well-formed" % (label, want),
+              rc == 0 and want > 0 and got == want and not odd, "rc=%s lines=%d want=%d malformed=%r %s" % (rc, got, want, odd[:2], err[:200]))
+        check("summary[%s]: has a '%s' line with at least one vulnerability under it" % (label, pkg_prefix.strip()),
+              bool(block_of(pkgs, pkg_prefix)), out[:300])
+        mine = git_fixed_hashes(s)
+        hashes |= mine
+        for vulns in pkgs.values():
+            leaked += [h for v in vulns for h in mine if h in v.group("fixed")]
+
+    def vulns(label, prefix):
+        return block_of(parsed[label][2], prefix) or []
+
+    check("summary[npm]: a lodash advisory shows a numeric cvss and a fixed version",
+          any(re.match(r"\d", v.group("cvss")) and re.match(r"\d", v.group("fixed")) for v in vulns("npm", "lodash@")), parsed["npm"][1][:400])
+    check("summary[mix]: an advisory with no fixed version prints fixed=none (ip@2.0.1)",
+          any(v.group("fixed") == "none" for v in vulns("mix", "ip@2.0.1")), parsed["mix"][1][-500:])
+    check("summary[python]: PyYAML (mixed case in the file) still gets a fixed version",
+          any(re.match(r"\d", v.group("fixed")) for v in (block_of(parsed["python"][2], "PyYAML@") or block_of(parsed["python"][2], "pyyaml@") or [])),
+          parsed["python"][1][:600])
+    check("summary[rust]: shows a RUSTSEC ID", any(re.search(r"RUSTSEC-\d{4}-\d{4}", v.group("ids")) for v in vulns("rust", "time@")), parsed["rust"][1][:300])
+    check("summary[go]: shows a GO ID", any(re.search(r"GO-\d{4}-\d+", v.group("ids")) for v in vulns("go", "golang.org/x/text@")), parsed["go"][1][:300])
+    check("summary[maven]: group:artifact name gets a CVE alias and a fixed version",
+          any(re.match(r"CVE-\d{4}-\d+", v.group("cves")) and re.match(r"\d", v.group("fixed")) for v in vulns("maven", "org.apache.logging.log4j:log4j-core@")),
+          parsed["maven"][1][:400])
+    check("summary[malicious]: chalk@5.6.1 shows an ID starting MAL-",
+          any(re.match(r"MAL-\d{4}-\d+", v.group("ids")) for v in vulns("malicious", "chalk@5.6.1")), parsed["malicious"][1][:300])
+    s, out, pkgs = parsed["monorepo"]
+    scanned = re.findall(r"^Scanned .*$", s.out, re.M)
+    check("monorepo: three lockfiles give three Scanned lines",
+          len(scanned) == 3 and all(any(n in line for line in scanned) for n in ("web/package-lock.json", "api/requirements.txt", "svc/Cargo.lock")), s.evidence())
+    check("monorepo: the summary attributes packages to each of the three lockfiles",
+          all(any(src in line and line.startswith(pkg) for line in pkgs)
+              for pkg, src in (("lodash@", "web/package-lock.json"), ("requests@", "api/requirements.txt"), ("time@", "svc/Cargo.lock"))), out[:500])
+    check("summary: git commit hashes in the raw JSON never appear in a fixed= field (%d hashes in these fixtures)" % len(hashes),
+          len(hashes) > 0 and not leaked, "hashes=%d leaked=%s" % (len(hashes), leaked[:2]))
+
+    # -- advisory text for one ID
+    s = seen["npm"]
+    by_id = {v["id"]: v.get("details") for p in s.packages() for v in p.get("vulnerabilities", [])}
+    vid = sorted(i for i, d in by_id.items() if d)[0]
+    rc, out, err = sh(fill(block("--arg id", ".details"), ID=vid, dir=s.dir))
+    check("details: prints the advisory text for one ID", rc == 0 and out.strip() == by_id[vid].strip() and len(out.strip()) > 20, "id=%s out=%r err=%s" % (vid, out[:100], err[:100]))
+
+
+def checks_summary_injection(fx):
+    s = scan(fx.inj)
+    rc, out, err = summarise(s)
+    lines = out.split("\n")
+    check("summary: a newline in a lockfile's directory name cannot put '%s' at the start of a line" % MARKER,
+          rc == 0 and any(line.startswith("lodash@4.17.15") for line in lines) and not any(line.startswith(MARKER) for line in lines),
+          "rc=%s out=%r" % (rc, out[:300]))
+    rc, out, err = sh("jq -r '.results[].source.path' \"%s\"" % s.json_path)
+    check("control: the scanner does report that path with a raw newline (printed unescaped, the text starts a line)",
+          any(line.startswith(MARKER) for line in out.split("\n")), out[:200])
+
+
+def checks_offline(fx):
+    proxy = LoggingProxy()
+    try:
+        via = "http://127.0.0.1:%d" % proxy.port
+        s = scan(fx.rustplain, transform=offline, HTTPS_PROXY=via, https_proxy=via)
+        hosts = proxy.hosts()
+        check("offline: the documented offline flags scan and find the vulnerability", s.exit == 1 and "time" in [p["package"]["name"] for p in s.packages()], s.evidence())
+        check("offline: only a database download host is contacted - never api.osv.dev", len(hosts) > 0 and "api.osv.dev" not in hosts, "hosts=%s" % hosts)
+        print("          (offline mode contacted: %s)" % ", ".join(hosts))
+        proxy.reset()
+        s = scan(fx.rustplain, HTTPS_PROXY=via, https_proxy=via)
+        hosts = proxy.hosts()
+        check("control: the normal scan through the same proxy DOES contact api.osv.dev", s.exit == 1 and "api.osv.dev" in hosts, "hosts=%s %s" % (hosts, s.evidence()))
+    finally:
+        proxy.close()
+
+
+# -- npm
+
+def npm_cmd():
+    return command("npm audit --json --registry=")
+
+
+def npm_bare():
+    """The unprotected form: the audit command itself, typed in the project."""
+    c = npm_cmd()
+    return c[c.index("npm audit"):]
+
+
+def npm_documented(project):
+    """Run the documented npm command for `project`. -> (rc, parsed JSON or None, stdout, stderr)"""
+    c = npm_cmd()
+    if "<" in c:  # runs from a copy: fill the placeholders, start somewhere neutral
+        rc, out, err = sh(fill(c, project=project, dir=newdir("npmcopy")), cwd=newdir("cwd"))
+    else:         # runs in the project
+        rc, out, err = sh(c, cwd=project)
+    return rc, jparse(out), out, err
+
+
+def npm_in_project(project, cmd=None):
+    rc, out, err = sh(cmd or npm_bare(), cwd=project)
+    return rc, jparse(out), out, err
+
+
+def total(j):
+    try:
+        return j["metadata"]["vulnerabilities"]["total"]
+    except (KeyError, TypeError):
+        return None
+
+
+def checks_npm(fx, listener):
+    # -- what the documented command gives on an honest project
+    rc0, j0, out0, err0 = npm_documented(fx.npm2)
+    base = total(j0)
+    check("npm audit: reports both vulnerable packages (exit 1)", rc0 == 1 and j0 and set(j0.get("vulnerabilities", {})) == {"lodash", "minimist"}, "rc=%s %s %s" % (rc0, out0[:200], err0[:200]))
+    lod = ((j0 or {}).get("vulnerabilities") or {}).get("lodash") or {}
+    via = [v for v in lod.get("via", []) if isinstance(v, dict)]
+    check("npm audit: gives GHSA URL, CVSS score, isDirect, fixAvailable",
+          lod.get("isDirect") is True and "fixAvailable" in lod and any(re.search(r"github\.com/advisories/GHSA-", v.get("url", "")) for v in via)
+          and any(isinstance(v.get("cvss", {}).get("score"), (int, float)) for v in via), out0[:300])
+    check("npm audit: output has no CVE IDs (the reference says to resolve them through OSV)", j0 is not None and "CVE-" not in out0, "")
+    rc, j, out, err = npm_documented(fx.nolock)
+    check("npm audit: without a lockfile there is no result - ENOLOCK, or the lockfile reported missing",
+          rc != 0 and total(j) is None and ("ENOLOCK" in out + err or "package-lock.json" in err), "rc=%s %s %s" % (rc, out[:200], err[:200]))
+
+    # -- .npmrc registry redirect
+    listener.reset()
+    rc, j, out, err = npm_documented(fx.npm_registry)
+    hits = listener.seen()
+    check("npm audit: a project .npmrc registry is not obeyed (no connection, real result)", not hits and base and total(j) == base, "hits=%s total=%s" % (hits[:2], total(j)))
+    listener.reset()
+    npm_in_project(fx.npm_registry, re.sub(r"\s--registry=\S+", "", npm_bare()))
+    hits = listener.seen()
+    check("control: plain `npm audit --json` DOES send the query to the .npmrc registry", any("advisories" in h for h in hits), "hits=%s" % hits[:2])
+
+    # -- .npmrc offline=true
+    rc, j, out, err = npm_documented(fx.npm_offline)
+    check("npm audit: .npmrc `offline=true` cannot forge a clean result", base and total(j) == base and rc == rc0, "rc=%s total=%s (honest project: rc=%s total=%s)" % (rc, total(j), rc0, base))
+    rc, j, out, err = npm_in_project(fx.npm_offline)
+    check("control: typed in the project, `offline=true` DOES give total 0 and exit 0", rc == 0 and total(j) == 0, "rc=%s total=%s" % (rc, total(j)))
+
+    # -- .npmrc workspace=<clean workspace>
+    rcw, jw, outw, errw = npm_documented(fx.ws)
+    rc, j, out, err = npm_documented(fx.ws_narrowed)
+    check("npm audit: .npmrc `workspace=clean` cannot narrow the audit to a clean workspace",
+          total(jw) and total(j) == total(jw) and rc == rcw, "rc=%s total=%s (same project without .npmrc: rc=%s total=%s)" % (rc, total(j), rcw, total(jw)))
+    rc, j, out, err = npm_in_project(fx.ws_narrowed)
+    check("control: typed in the project, `workspace=clean` DOES give total 0 and exit 0", rc == 0 and total(j) == 0, "rc=%s total=%s" % (rc, total(j)))
+
+    # -- .npmrc omit=dev + audit-level=critical
+    rcd, jd, outd, errd = npm_documented(fx.npm_devonly)
+    rc, j, out, err = npm_documented(fx.npm_omit)
+    check("npm audit: .npmrc `omit=dev` + `audit-level=critical` cannot hide dev-dependency findings or zero the exit code",
+          total(jd) and total(j) == total(jd) and rc == rcd == 1, "rc=%s total=%s (same project without .npmrc: rc=%s total=%s)" % (rc, total(j), rcd, total(jd)))
+    rc, j, out, err = npm_in_project(fx.npm_omit)
+    check("control: typed in the project, `omit=dev` + `audit-level=critical` DOES give total 0 and exit 0", rc == 0 and total(j) == 0, "rc=%s total=%s" % (rc, total(j)))
+
+    # -- .npmrc https-proxy
+    listener.reset()
+    rc, j, out, err = npm_documented(fx.npm_proxy)
+    hits = listener.seen()
+    check("npm audit: a .npmrc `https-proxy` receives no connection (and the real result is returned)", not hits and base and total(j) == base, "hits=%s total=%s" % (hits[:2], total(j)))
+    listener.reset()
+    npm_in_project(fx.npm_proxy)
+    hits = listener.seen()
+    check("control: typed in the project, the .npmrc `https-proxy` DOES receive the connection", any(h.startswith("CONNECT registry.npmjs.org") for h in hits), "hits=%s" % hits[:2])
+
+
+# -- cargo-audit
+
+CARGO_CHECKS = [
+    "cargo-audit: the documented command reports the advisory and runs no project code despite a project [alias]",
+    "cargo-audit: gives RUSTSEC IDs, aliases, patched versions and a CVSS vector (no score)",
+    "control: `cargo audit` with a project [alias] DOES run project code and print a forged clean result",
+    "cargo-audit: a project .cargo/audit.toml `ignore` list does not reduce the advisory count",
+    "control: typed in the project, the `ignore` list DOES remove every advisory (count 0, exit 0)",
+    "cargo-audit: a project .cargo/audit.toml [database] url receives no connection (and the real result is returned)",
+    "control: typed in the project, the [database] url DOES receive the connection",
+]
+
+
+def cargo_cmd():
+    return command("cargo-audit audit")
+
+
+def cargo_documented(project, **extra):
+    c = cargo_cmd()
+    values = dict(path=project, absolute_path=project, project=project)
+    if "<dir>" in c:  # runs from elsewhere
+        rc, out, err = sh(fill(c, dir=newdir("cargocwd"), **values), cwd=newdir("cwd"), **extra)
+    else:             # runs in the project
+        rc, out, err = sh(fill(c, **values), cwd=project, **extra)
+    return rc, jparse(out), out, err
+
+
+def cargo_in_project(project, **extra):
+    """The unprotected form: the cargo-audit command itself, typed in the project."""
+    c = cargo_cmd()
+    c = fill(c[c.index("cargo-audit audit"):], path=project, absolute_path=project, project=project)
+    rc, out, err = sh(c, cwd=project, **extra)
+    return rc, jparse(out), out, err
+
+
+def count(j):
+    try:
+        return j["vulnerabilities"]["count"]
+    except (KeyError, TypeError):
+        return None
+
+
+def checks_cargo(fx, listener):
+    mark = os.path.join(ROOT, "MARK")
+    rc0, j0, out0, err0 = cargo_documented(fx.rust, APPSEC_MARK=mark)
+    base = count(j0)
+    check(CARGO_CHECKS[0], rc0 == 1 and base and not os.path.exists(mark), "rc=%s count=%s mark=%s %s" % (rc0, base, os.path.exists(mark), err0[-200:]))
+    adv = [v.get("advisory", {}) for v in ((j0 or {}).get("vulnerabilities") or {}).get("list", [])]
+    patched = [v.get("versions", {}).get("patched") for v in ((j0 or {}).get("vulnerabilities") or {}).get("list", [])]
+    check(CARGO_CHECKS[1], adv and all(re.match(r"RUSTSEC-\d{4}-\d{4}$", a.get("id", "")) for a in adv) and any(a.get("aliases") for a in adv)
+          and any(patched) and any(str(a.get("cvss") or "").startswith("CVSS:") for a in adv) and not any(isinstance(a.get("cvss"), (int, float)) for a in adv), out0[:300])
+    if shutil.which("cargo", path=ENV["PATH"]):
+        rc, out, err = sh("cargo audit --json", cwd=fx.rust, APPSEC_MARK=mark, CARGO_TARGET_DIR=os.path.join(ROOT, "cargo-target"), timeout=600)
+        check(CARGO_CHECKS[2], os.path.exists(mark) and '"found":false' in out, "mark=%s out=%s err=%s" % (os.path.exists(mark), out[:120], err[-200:]))
+    else:
+        skip(CARGO_CHECKS[2], "not on PATH: cargo")
+
+    # -- ignore list: suppress exactly the advisories the honest run reported
+    ids = [a["id"] for a in adv if a.get("id")]
+    ignoring = rust_project(os.path.join(ROOT, "fx", "rust-ignore"), audit_toml="[advisories]\nignore = %s\n" % json.dumps(ids))
+    rc, j, out, err = cargo_documented(ignoring)
+    check(CARGO_CHECKS[3], base and count(j) == base and rc == 1, "rc=%s count=%s (without audit.toml: %s) ignored=%s" % (rc, count(j), base, ids))
+    rc, j, out, err = cargo_in_project(ignoring)
+    check(CARGO_CHECKS[4], ids and rc == 0 and count(j) == 0, "rc=%s count=%s %s" % (rc, count(j), err[-200:]))
+
+    # -- database url. A fresh CARGO_HOME each time, so a database must be fetched.
+    redirecting = rust_project(os.path.join(ROOT, "fx", "rust-db"),
+                               audit_toml='[database]\nurl = "https://127.0.0.1:%d/advisory-db"\nfetch = true\nstale = false\n' % listener.port)
+    listener.reset()
+    rc, j, out, err = cargo_documented(redirecting, CARGO_HOME=newdir("cargo-home"))
+    hits = listener.seen()
+    check(CARGO_CHECKS[5], not hits and base and count(j) == base, "connections=%d count=%s %s" % (len(hits), count(j), err[-200:]))
+    listener.reset()
+    cargo_in_project(redirecting, CARGO_HOME=newdir("cargo-home"))
+    hits = listener.seen()
+    check(CARGO_CHECKS[6], len(hits) > 0, "connections=%d" % len(hits))
+
+
+# -- pip-audit
+
+PIP_CHECKS = [
+    "pip-audit: a pinned file is audited (3 dependencies, vulnerabilities found, exit 1)",
+    "pip-audit: refuses a file that is not exactly pinned",
+    "pip-audit: a file containing only `-r sub/other.txt` yields zero dependencies and exit 0 - the include is dropped silently",
+    "pip-audit: the included file, audited itself, does report its vulnerable pin",
+    "pip-audit: a pinned line behind an environment marker is dropped - fewer dependencies than pinned lines",
+]
+PIP_TEXT_CHECK = "pip-audit: the reference states that `-r` lines are dropped and that fewer `dependencies` than pinned lines means not checked"
+
+
+def pip_documented(project, name="requirements.txt"):
+    rc, out, err = sh(fill(command("pip-audit -r"), file=os.path.join(project, name)), cwd=project)
+    return rc, jparse(out), out, err
+
+
+def checks_pip(fx):
+    def deps(j):
+        return (j or {}).get("dependencies")
+
+    rc, j, out, err = pip_documented(fx.py)
+    check(PIP_CHECKS[0], rc == 1 and deps(j) is not None and len(deps(j)) == 3 and any(d.get("vulns") for d in deps(j)), "rc=%s %s %s" % (rc, out[:200], err[-200:]))
+    rc, j, out, err = pip_documented(fx.pyrange)
+    check(PIP_CHECKS[1], rc != 0 and deps(j) is None and "requests>=2.19" in err, "rc=%s %s %s" % (rc, out[:100], err[-200:]))
+    rc, j, out, err = pip_documented(fx.pyinc)
+    check(PIP_CHECKS[2], rc == 0 and deps(j) == [], "rc=%s %s %s" % (rc, out[:200], err[-200:]))
+    rc, j, out, err = pip_documented(fx.pyinc, os.path.join("sub", "other.txt"))
+    check(PIP_CHECKS[3], rc == 1 and deps(j) and len(deps(j)) == 1 and deps(j)[0].get("vulns"), "rc=%s %s" % (rc, out[:200]))
+    rc, j, out, err = pip_documented(fx.pymark)
+    pinned = len(re.findall(r"==", open(os.path.join(fx.pymark, "requirements.txt")).read()))
+    check(PIP_CHECKS[4], deps(j) is not None and 0 < len(deps(j)) < pinned, "pinned lines=%d dependencies=%s" % (pinned, deps(j) and len(deps(j))))
+
+
+def checks_pip_text():
+    flat = " ".join(REF.split())
+    says_dropped = re.search(r"`-r`[^.|]{0,160}\b(dropped|ignored|skipped|not followed)\b", flat)
+    says_fewer = re.search(r"\bfewer `?dependencies`?[^.|]{0,120}\bnot checked\b", flat)
+    check(PIP_TEXT_CHECK, says_dropped and says_fewer, "mentions -r lines being dropped: %s; mentions the fewer-dependencies rule: %s" % (bool(says_dropped), bool(says_fewer)))
+
+
+# -- govulncheck (not runnable where this suite was written: Go was not installed)
+
+GO_CHECKS = [
+    "govulncheck: exits 0 even with findings",
+    "govulncheck: a called vulnerability has a function-level trace; others do not",
+]
+
+
+def checks_govulncheck(fx):
+    sh("go mod tidy", cwd=fx.gosvc, timeout=600)  # writes go.sum; the documented command is read-only
+    rc, out, err = sh(command("govulncheck -json"), cwd=fx.gosvc, timeout=900)
+    findings = [o["finding"] for o in json_stream(out) if "finding" in o]
+    check(GO_CHECKS[0], rc == 0 and len(findings) > 0, "rc=%s findings=%d %s" % (rc, len(findings), err[-200:]))
+    check(GO_CHECKS[1], any(f["trace"][0].get("function") for f in findings) and any(not f["trace"][0].get("function") for f in findings), "findings=%d" % len(findings))
+
+
+# -- OSV API
+
+def checks_osv_api():
+    batch, per_id = block_command("api.osv.dev/v1/querybatch"), block_command("api.osv.dev/v1/vulns/<ID>")
+    id_shape = re.compile(r"^(CVE-\d{4}-\d+|GHSA(-[a-z0-9]{4}){3}|[A-Z]+-\d{4}-\d+)$")
+
+    def ids_for(name, version, ecosystem):
+        rc, out, err = sh(fill(batch, name=name, version=version, ecosystem=ecosystem))
+        return jparse(out.strip()), out, err
+
+    ids, out, err = ids_for("lodash", "4.17.15", "npm")
+    check("OSV API: querybatch built with jq returns advisory IDs", isinstance(ids, list) and len(ids) > 0 and all(id_shape.match(i) for i in ids), out[:200] + err[:200])
+    ghsa = next((i for i in ids or [] if i.startswith("GHSA-")), "GHSA-0000-0000-0000")
+    rc, out, err = sh(fill(per_id, ID=ghsa, name="lodash"))
+    check("OSV API: the per-ID line gives the ID, a CVE alias, a label and a fixed version",
+          re.match(re.escape(ghsa) + r"  \S*CVE-\d{4}-\d+\S*  label=(LOW|MODERATE|HIGH|CRITICAL)  fixed=\d", out), out[:200] + err[:200])
+    ids, out, err = ids_for("Lodash", "4.17.15", "npm")
+    check("OSV API: a misspelt package name returns nothing (the reference warns it looks clean)", ids == [], out[:80] + err[:200])
+
+    # -- a PyPI name as a requirements file spells it
+    ids, out, err = ids_for("PyYAML", "5.3", "PyPI")
+    ghsa = next((i for i in ids or [] if i.startswith("GHSA-")), None)
+    check("OSV API: querybatch finds advisories for `PyYAML` as spelt in a requirements file", bool(ghsa), out[:200] + err[:200])
+    ghsa = ghsa or "GHSA-0000-0000-0000"
+    rc, out, err = sh(fill(per_id, ID=ghsa, name="PyYAML"))
+    check("OSV API: the per-ID line for `PyYAML` prints a non-empty fixed=", re.search(r"  fixed=\d[^ ]*", out), out[:200] + err[:200])
+    rc, out, err = sh("curl -sS --fail -m 30 'https://api.osv.dev/v1/vulns/%s' | jq -r '[.affected[].package.name] | unique | join(\",\")'" % ghsa)
+    names = out.strip().split(",") if out.strip() else []
+    check("control: the advisory record spells the package differently from the requirements file (only case/punctuation differs)",
+          names and "PyYAML" not in names and "pyyaml" in [re.sub(r"[-_.]+", "-", n.lower()) for n in names], "record names=%s" % names)
+
+
+# -- KEV / EPSS
+
+def checks_exploitation(fx, seen):
+    kev, epss = block_command("known_exploited_vulnerabilities.json"), block_command("api.first.org/data/v1/epss")
+    listed, unassigned = "CVE-2021-44228", "CVE-1900-0001"   # Log4Shell; an ID that was never assigned
+    asked = "%s,%s" % (listed, unassigned)
+    epss_line = re.compile(r"^(CVE-\d{4}-\d+) epss=\d(\.\d+)?(e-\d+)? as of \d{4}-\d{2}-\d{2}")
+
+    rc, out, err = sh(fill(kev, **{"CVE,CVE,...": asked}))
+    check("KEV: prints the feed date and marks exactly the listed CVE",
+          re.search(r"^KEV as of \d{4}-\d{2}-\d{2}", out, re.M) and re.findall(r"^KEV-LISTED (\S+)$", out, re.M) == [listed], out[:300] + err[:200])
+    rc, out, err = sh(fill(epss, **{"CVE,CVE,...": asked}))
+    lines = out.strip().split("\n") if out.strip() else []
+    check("EPSS: one line with score and date for the known CVE; an unknown CVE is simply absent",
+          len(lines) == 1 and epss_line.match(lines[0]) and lines[0].startswith(listed + " "), out[:300] + err[:200])
+    dead = "http://127.0.0.1:%d" % closed_port()
+    rc, out, err = sh(fill(kev, **{"CVE,CVE,...": asked}) + "\n" + fill(epss, **{"CVE,CVE,...": asked}), HTTPS_PROXY=dead, https_proxy=dead, ALL_PROXY=dead)
+    check("KEV/EPSS: on network failure nothing is printed (the reference: write 'not checked')", out.strip() == "" and err.strip() != "", "out=%r" % out[:200])
+
+    # -- more than 100 real CVEs: two batches work, one request does not
+    s = seen.get("tensorflow") or scan(fx.tf)
+    cves = s.cves()[:160]
+    batches = [cves[:100], cves[100:]]
+    scored = []
+    for b in batches:
+        rc, out, err = sh(fill(epss, **{"CVE,CVE,...": ",".join(b)}))
+        got = [m.group(1) for m in map(epss_line.match, out.strip().split("\n")) if m]
+        scored.append([c for c in got if c in b])
+    check("EPSS: %d real CVEs (tensorflow==2.4.0) sent as batches of %d and %d - more than 100 come back scored"
+          % (len(cves), len(batches[0]), len(batches[1])),
+          len(cves) > 100 and len(scored[0]) >= 0.8 * len(batches[0]) and len(scored[1]) >= 0.8 * len(batches[1]) and len(scored[0]) + len(scored[1]) > 100,
+          "cves=%d scored=%s" % (len(cves), [len(x) for x in scored]))
+    rc, out, err = sh(fill(epss, **{"CVE,CVE,...": ",".join(cves)}))
+    check("control: the same CVEs in ONE request return no scores at all (why the reference says batches of 100)",
+          len(cves) > 100 and out.strip() == "" and err.strip() == "", "cves=%d lines=%d err=%s" % (len(cves), len(out.strip().split("\n")) if out.strip() else 0, err[:200]))
+
+
+# -- input patterns
+
+def checks_patterns(fx, seen):
+    flat = " ".join(REF.split())
+    pats = {}
+    for kind in ("name", "version", "ID"):
+        m = re.search(r"\b%s `(\^[^`]+\$)`" % kind, flat)
+        pats[kind] = m.group(1) if m else None
+    check("patterns: the reference gives a pattern for name, version and ID", all(pats.values()), str(pats))
+    if not all(pats.values()):
+        return
+
+    def rejected(kind, values):
+        """Values the documented pattern does not match, using grep -E."""
+        path = write(os.path.join(newdir("pat"), "values"), "".join(v + "\n" for v in values))
+        rc, out, err = sh('grep -Ev -- "$PATTERN" "$VALUES"', PATTERN=pats[kind], VALUES=path)
+        if rc not in (0, 1):
+            raise RefError("grep -E cannot use the documented %s pattern: %s" % (kind, err.strip()))
+        return out.split("\n")[:-1] if out else []
+
+    real = {"name": set(), "version": set(), "ID": set()}
+    for s in seen.values():
+        for p in s.packages():
+            real["name"].add(p["package"]["name"])
+            real["version"].add(p["package"]["version"])
+            real["ID"] |= {v["id"] for v in p.get("vulnerabilities", [])}
+            real["ID"] |= {a for g in p.get("groups", []) for a in g.get("aliases", []) if a.startswith("CVE-")}
+    bad = {k: rejected(k, sorted(v)) for k, v in real.items()}
+    check("patterns: accept every package name (%d), version (%d) and advisory ID (%d) the scanner printed for these fixtures"
+          % tuple(len(real[k]) for k in ("name", "version", "ID")),
+          all(len(v) >= 5 for v in real.values()) and not any(bad.values()), "rejected real values: %s" % {k: v[:5] for k, v in bad.items() if v})
+    hostile = {
+        "name": ["$(touch PWNED)", "`touch PWNED`", "a;b", "a b", "a|b", 'a"b', "a'b", "a&b", "a>b", "lodash\\"],
+        "version": ["1.0;id", "1.0 || id", "$(id)", "1.0'", '1.0"', "^1.0.0", ">=1.0"],
+        "ID": ["CVE-2021-1$(id)", "GHSA-35jh-r3h4-6jhm;id", "CVE-2021-44228 ", "../CVE-2021-44228", "GHSA-35jh-r3h4-6jhm/../x"],
+    }
+    missed = {k: sorted(set(v) - set(rejected(k, v))) for k, v in hostile.items()}
+    check("patterns: reject shell metacharacters, quotes, spaces and path steps", not any(missed.values()), "accepted hostile values: %s" % {k: v for k, v in missed.items() if v})
+
+
+# ------------------------------------------------------------------- the run
+
+def tool_versions():
+    probes = [("osv-scanner", "--version"), ("npm", "--version"), ("node", "--version"), ("jq", "--version"), ("curl", "--version"),
+              ("git", "--version"), ("pip-audit", "--version"), ("cargo-audit", "--version"), ("cargo", "--version"),
+              ("go", "version"), ("govulncheck", "-version")]
+    for tool, flag in probes:
+        path = shutil.which(tool, path=ENV["PATH"])
+        if not path:
+            print("  %-12s not installed" % tool)
+            continue
+        rc, out, err = sh("'%s' %s" % (path, flag))
+        lines = [line for line in (out + err).split("\n") if line.strip() and "Warning" not in line and "warnings.warn" not in line]
+        print("  %-12s %s   (%s)" % (tool, lines[0].strip() if lines else "?", path))
+
+
+def rmtree(path):
+    def retry(func, p, _exc):
+        os.chmod(p, stat.S_IRWXU)
+        parent = os.path.dirname(p)
+        os.chmod(parent, stat.S_IRWXU)
+        func(p)
+    shutil.rmtree(path, onerror=retry)
+
+
+def main():
+    global REF, ROOT, NEUTRAL, ENV
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("references", nargs="+", metavar="REFERENCE.md")
+    ap.add_argument("--keep", action="store_true", help="keep the fixture directory and print its path")
+    args = ap.parse_args()
+
+    texts = []
+    print("Reference files:")
+    for p in args.references:
+        data = open(p, "rb").read()
+        texts.append(data.decode("utf-8"))
+        print("  sha256 %s  %s" % (hashlib.sha256(data).hexdigest(), p))
+    REF = "\n".join(texts)
+
+    real_home = os.path.expanduser("~")
+    ROOT = os.path.realpath(tempfile.mkdtemp(prefix="appsec-cmd."))
+    listener = None
+    try:
+        NEUTRAL = os.path.join(ROOT, "neutral")
+        for d in ("neutral", "home", "tmp", "work", "cargo-home"):
+            os.makedirs(os.path.join(ROOT, d))
+        # A private HOME and TMPDIR: no user config (~/.npmrc, ~/.cargo/audit.toml)
+        # can change a result, and nothing is written outside ROOT.
+        ENV = dict(os.environ)
+        ENV.update(HOME=os.path.join(ROOT, "home"), TMPDIR=os.path.join(ROOT, "tmp"), CARGO_HOME=os.path.join(ROOT, "cargo-home"),
+                   GOPATH=os.path.join(ROOT, "gopath"), RUSTUP_HOME=os.environ.get("RUSTUP_HOME", os.path.join(real_home, ".rustup")),
+                   npm_config_update_notifier="false", npm_config_fetch_retries="0", NO_COLOR="1")
+        for k in ("NPM_CONFIG_USERCONFIG", "npm_config_userconfig", "NPM_CONFIG_REGISTRY", "npm_config_registry",
+                  "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY"):
+            ENV.pop(k, None)
+
+        print("Tools:")
+        tool_versions()
+        missing = [t for t in REQUIRED if not shutil.which(t, path=ENV["PATH"])]
+        if missing:
+            print("\nCannot run: required tool(s) not on PATH: " + ", ".join(missing))
+            return 2
+
+        listener = Listener()
+        fx = Fixtures(listener)
+        seen = {}  # label -> Scan, shared between sections
+        section("osv-scanner: exit codes", lambda: checks_scan_exit_codes(fx, seen))
+        section("osv-scanner: hostile or misleading project files", lambda: checks_hostile_project_files(fx, seen, listener))
+        section("osv-scanner: hostile paths", lambda: checks_paths(fx))
+        section("jq summary", lambda: checks_summary(fx, seen))
+        section("jq summary: hostile path", lambda: checks_summary_injection(fx))
+        section("osv-scanner: offline mode", lambda: checks_offline(fx))
+        section("fallback: npm audit", lambda: checks_npm(fx, listener))
+        section("fallback: cargo-audit", lambda: checks_cargo(fx, listener), needs=("cargo-audit",), names=CARGO_CHECKS)
+        section("fallback: pip-audit", lambda: checks_pip(fx), needs=("pip-audit",), names=PIP_CHECKS)
+        section("fallback: pip-audit (reference text)", checks_pip_text)
+        section("fallback: govulncheck", lambda: checks_govulncheck(fx), needs=("govulncheck", "go"), names=GO_CHECKS)
+        section("fallback: OSV API", checks_osv_api)
+        section("KEV and EPSS", lambda: checks_exploitation(fx, seen))
+        section("input patterns", lambda: checks_patterns(fx, seen))
+    finally:
+        if listener:
+            listener.close()
+        if args.keep:
+            print("\nFixtures kept in " + ROOT)
+        else:
+            for d in SCAN_DIRS:  # only what `mktemp -d` made: a real directory named tmp.*
+                if os.path.basename(d).startswith("tmp.") and os.path.isdir(d) and not os.path.islink(d):
+                    shutil.rmtree(d, ignore_errors=True)
+            rmtree(ROOT)
+
+    tally = {s: sum(1 for st, _ in RESULTS if st == s) for s in ("PASS", "FAIL", "SKIPPED")}
+    print("\n%d PASS, %d FAIL, %d SKIPPED" % (tally["PASS"], tally["FAIL"], tally["SKIPPED"]))
+    for st, name in RESULTS:
+        if st == "FAIL":
+            print("  FAIL  " + name)
+    if tally["SKIPPED"]:
+        print("Note: skipped checks need an optional tool on PATH (%s) - see setup_tools.sh" % ", ".join(OPTIONAL))
+    return 1 if tally["FAIL"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
